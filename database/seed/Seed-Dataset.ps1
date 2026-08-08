@@ -248,6 +248,16 @@ function Get-SeedDataset
     )
 
     $caps = $script:SeedCaps
+    $credentialLifetimes = [ordered]@{
+        API_KEY = [ordered]@{
+            CreateSeconds = 7776000 # 90 days
+            RotateSeconds = 2592000 # 30 days
+        }
+        OAUTH2 = [ordered]@{
+            CreateSeconds = 5184000 # 60 days
+            RotateSeconds = 3600    # exact configured/absolute minimum: 1 hour
+        }
+    }
 
     # Volumes are TOTALS including what fn_tenant_bootstrap already created (1 identity,
     # 2 roles, 1 POV, 1 canonical alias per tenant).
@@ -394,6 +404,7 @@ function Get-SeedDataset
     return [ordered]@{
         Scale             = $Scale
         Caps              = $caps
+        CredentialLifetimes = $credentialLifetimes
         Tenants           = $tenants
         Shares            = $shares
         TrafficWeights    = $trafficWeights

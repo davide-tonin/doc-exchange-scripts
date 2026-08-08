@@ -27,7 +27,8 @@ revision produces the same graph.
 .PARAMETER SkipReset
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
-database must already expose the OAuth2 schema contract at migration V053 or the seed aborts.
+database must already expose the exact published V001..V053 inventory and identity credential-expiry
+catalog contract or the seed aborts.
 
 .EXAMPLE
 .\seed-ui.ps1
@@ -129,41 +130,54 @@ if (-not (Test-SeedDatabaseReachable))
         "The alias-promotion and backdating passes need the same database used by the application.")
 }
 
-$oauth2SchemaState = (Invoke-SeedSql -Sql @"
+$databaseContractState = (Invoke-SeedSql -Sql @"
+WITH migration_contract AS (
+    SELECT ARRAY_AGG(version::INT ORDER BY version::INT) AS installed
+    FROM de_schema.flyway_schema_history
+    WHERE success = TRUE AND version IS NOT NULL
+), column_contract AS (
+    SELECT data_type, is_nullable, column_default
+    FROM information_schema.columns
+    WHERE table_schema = 'de_schema'
+      AND table_name = 'identity'
+      AND column_name = 'credential_expires_at'
+), check_contract AS (
+    SELECT pg_get_constraintdef(c.oid) AS definition, c.convalidated
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'de_schema'
+      AND t.relname = 'identity'
+      AND c.conname = 'ck__identity__credential_expiry_shape'
+)
 SELECT CONCAT_WS('|',
-    COALESCE((
-        SELECT MAX(version)::TEXT
-        FROM de_schema.flyway_schema_history
-        WHERE success = TRUE
-    ), ''),
-    EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'de_schema'
-          AND table_name = 'identity'
-          AND column_name = 'oauth2_provider'
-    ),
-    EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'de_schema'
-          AND table_name = 'tenant'
-          AND column_name = 'google_hosted_domain'
-    ),
-    EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'de_schema'
-          AND table_name = 'tenant'
-          AND column_name = 'microsoft_entra_tenant_id'
-    )
+    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 53)) FROM migration_contract), FALSE),
+    NOT EXISTS (SELECT 1 FROM de_schema.flyway_schema_history WHERE success = FALSE),
+    (SELECT COUNT(*) = 1 FROM column_contract),
+    COALESCE((SELECT data_type = 'timestamp with time zone'
+                  AND is_nullable = 'YES'
+                  AND column_default IS NULL FROM column_contract), FALSE),
+    (SELECT COUNT(*) = 1 FROM check_contract),
+    COALESCE((SELECT convalidated AND
+        REGEXP_REPLACE(definition, '\s+', '', 'g') = REGEXP_REPLACE(
+            'CHECK (((credential_expires_at IS NOT NULL) = ((lookup_key IS NOT NULL) AND ((auth_type = ''AK''::bpchar) OR ((auth_type = ''O2''::bpchar) AND (type = ''SV''::bpchar) AND (oauth2_provider IS NULL))))))',
+            '\s+', '', 'g') FROM check_contract), FALSE),
+    COALESCE((SELECT col_description('de_schema.identity'::regclass, a.attnum) =
+        'Non-secret current-version credential metadata, independent of identity.expires_at: the exact API-key or OAuth2-service credential expiry, NULL when no expiring credential is represented, and never a replacement for validating the presented signed credential.'
+        FROM pg_attribute a
+        WHERE a.attrelid = 'de_schema.identity'::regclass
+          AND a.attname = 'credential_expires_at'), FALSE)
 );
 "@ | Out-String).Trim()
 
-if ($oauth2SchemaState -ne '053|t|t|t')
+if ($databaseContractState -ne 't|t|t|t|t|t|t')
 {
-    throw ("The local QA database is stale (schema contract '$oauth2SchemaState'; expected " +
-        "'053|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway clean/migrate rebuilds " +
-        "the database from the OAuth2 schema before the service or UI reads identities.")
+    throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
+        "'t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway clean/migrate " +
+        "rebuilds exact V001..V053 with identity.credential_expires_at and " +
+        "ck__identity__credential_expiry_shape before the service or UI reads identities.")
 }
-Write-SeedStep "OAuth2 database schema contract V053 is present"
+Write-SeedStep "Published database contract V001..V053 with credential expiry is exact"
 
 # --- Phases 1-8 ---------------------------------------------------------------------------------
 

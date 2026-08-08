@@ -13,11 +13,6 @@ Set-StrictMode -Version 2.0
 . "$PSScriptRoot\Seed-Common.ps1"
 . "$PSScriptRoot\Seed-Dataset.ps1"
 
-# API-key lifetime in seconds. The API accepts 1 hour (3600) through 180 days (15552000)
-# inclusive; 90 days is the documented example and keeps every seeded key valid well past
-# the life of a seeded dataset.
-$script:SeedApiKeyLifetimeSeconds = 7776000
-
 function New-SeedRandom
 {
     param([int] $Seed)
@@ -29,6 +24,54 @@ function Get-SeedIsoNow
     param([int] $AddDays = 0, [int] $AddMonths = 0)
     $value = (Get-Date).ToUniversalTime().AddDays($AddDays).AddMonths($AddMonths)
     return $value.ToString("yyyy-MM-ddTHH:mm:ss") + "Z"
+}
+
+function Get-SeedRequiredProperty
+{
+    param($Value, [string] $Name, [string] $Context)
+    if ($null -eq $Value -or $null -eq $Value.PSObject.Properties[$Name])
+    {
+        throw ("{0} omitted required property '{1}'." -f $Context, $Name)
+    }
+    return $Value.PSObject.Properties[$Name].Value
+}
+
+function Assert-SeedCredentialExpiry
+{
+    param(
+        [Parameter(Mandatory = $true)] $Expected,
+        [Parameter(Mandatory = $true)] $Actual,
+        [Parameter(Mandatory = $true)] [string] $Method,
+        [Parameter(Mandatory = $true)] [string] $IdentityId,
+        [Parameter(Mandatory = $true)] [string] $Context
+    )
+
+    try
+    {
+        $expectedInstant = [DateTimeOffset]::Parse([string] $Expected).ToUniversalTime()
+        $actualInstant = [DateTimeOffset]::Parse([string] $Actual).ToUniversalTime()
+    }
+    catch
+    {
+        throw ("{0} returned malformed credential expiry for identity {1} ({2})." `
+                -f $Context, $IdentityId, $Method)
+    }
+    if ($expectedInstant -ne $actualInstant)
+    {
+        throw ("{0} credential expiry mismatch for identity {1} ({2}): expected {3}, got {4}." `
+                -f $Context, $IdentityId, $Method, $Expected, $Actual)
+    }
+    return [string] $Actual
+}
+
+function Assert-SeedNullCredentialExpiry
+{
+    param($Item, [string] $IdentityId, [string] $Context)
+    $expiry = Get-SeedRequiredProperty -Value $Item -Name "credential_expires_at" -Context $Context
+    if ($null -ne $expiry)
+    {
+        throw ("{0} expected null credential expiry for password identity {1}." -f $Context, $IdentityId)
+    }
 }
 
 function Get-SeedSlug
@@ -448,9 +491,23 @@ function Add-SeedIdentities
         $base = $Dataset.ServiceNames[$i % $Dataset.ServiceNames.Count]
         $name = $base
         if ($i -ge $Dataset.ServiceNames.Count) { $name = "{0} {1}" -f $base, ([Math]::Floor($i / $Dataset.ServiceNames.Count) + 1) }
+        $method = if ($i % 2 -eq 0) { "API_KEY" } else { "OAUTH2" }
+        $lifetime = $Dataset.CredentialLifetimes[$method].CreateSeconds
+        # Keep the first service enabled for cross-tenant sharing. The second is a deterministic
+        # disabled fixture whose credential is rotated later, proving rotation and enablement are
+        # independent administrator operations.
+        $status = if ($i -eq 1) { "DISABLED" } else { "ENABLED" }
 
+        $credentials = if ($method -eq "API_KEY")
+        {
+            @{ auth_type = "API_KEY"; expires_in = $lifetime }
+        }
+        else
+        {
+            @{ auth_type = "OAUTH2"; grant_type = "CLIENT_CREDENTIALS"; expires_in = $lifetime }
+        }
         $body = @{
-            credentials  = @{ auth_type = "API_KEY"; expires_in = $script:SeedApiKeyLifetimeSeconds }
+            credentials  = $credentials
             display_name = $name
             status       = "ENABLED"
             type         = "SERVICE_ACCOUNT"
@@ -459,9 +516,62 @@ function Add-SeedIdentities
             -Route "/identities/" -Body $body -AllowStatus @(409, 422)
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("identity=$($result.Status)"); return }
 
+        $identityId = $result.Json.item.id
+        $etag = $result.ETag
+        $itemExpiry = Get-SeedRequiredProperty -Value $result.Json.item `
+            -Name "credential_expires_at" -Context "service identity create item"
+        if ($method -eq "API_KEY")
+        {
+            $oneTimeExpiry = Get-SeedRequiredProperty -Value $result.Json.credentials `
+                -Name "expires_at" -Context "API-key create credentials"
+            $credentialExpiry = Assert-SeedCredentialExpiry -Expected $oneTimeExpiry -Actual $itemExpiry `
+                -Method $method -IdentityId $identityId -Context "create"
+            $apiKey = Get-SeedRequiredProperty -Value $result.Json.credentials -Name "api_key" `
+                -Context "API-key create credentials"
+            Assert-SeedApiKeyCredential -Tenant $Tenant -ApiKey $apiKey `
+                -Context ("created API-key proof [{0}]" -f $Tenant.Key)
+            $result.Json.credentials.api_key = $null
+            $apiKey = $null
+        }
+        else
+        {
+            $oneTimeExpiry = Get-SeedRequiredProperty -Value $result.Json.credentials `
+                -Name "client_secret_expires_at" -Context "OAuth2 create credentials"
+            $credentialExpiry = Assert-SeedCredentialExpiry -Expected $oneTimeExpiry -Actual $itemExpiry `
+                -Method $method -IdentityId $identityId -Context "create"
+            $clientId = Get-SeedRequiredProperty -Value $result.Json.credentials -Name "client_id" `
+                -Context "OAuth2 create credentials"
+            $clientSecret = Get-SeedRequiredProperty -Value $result.Json.credentials -Name "client_secret" `
+                -Context "OAuth2 create credentials"
+            Assert-SeedOauth2ClientCredential -ClientId $clientId -ClientSecret $clientSecret `
+                -Context ("created OAuth2 identity {0}" -f $identityId)
+            $result.Json.credentials.client_secret = $null
+            $clientSecret = $null
+        }
+
+        $createdRead = Invoke-SeedTenantApi -Tenant $Tenant -Context "service identity after create" `
+            -Method GET -Route ("/identities/{0}" -f $identityId)
+        $readExpiry = Get-SeedRequiredProperty -Value $createdRead.Json `
+            -Name "credential_expires_at" -Context "service identity GET after create"
+        $credentialExpiry = Assert-SeedCredentialExpiry -Expected $credentialExpiry -Actual $readExpiry `
+            -Method $method -IdentityId $identityId -Context "GET after create"
+        if ($status -eq "DISABLED")
+        {
+            $patched = Invoke-SeedTenantApi -Tenant $Tenant -Context "service identity disable" -Method PATCH `
+                -Route ("/identities/{0}" -f $identityId) `
+                -Body @{ display_name = $name; status = "DISABLED" } `
+                -Header @{ "If-Match" = $etag }
+            $etag = $patched.ETag
+            $patchedExpiry = Get-SeedRequiredProperty -Value $patched.Json `
+                -Name "credential_expires_at" -Context "service identity disable"
+            $credentialExpiry = Assert-SeedCredentialExpiry -Expected $credentialExpiry -Actual $patchedExpiry `
+                -Method $method -IdentityId $identityId -Context "profile carry"
+        }
+
         [void] $Tenant.Identities.Add([pscustomobject]@{
-            Id = $result.Json.item.id; DisplayName = $name; Email = $null
-            Type = "SERVICE_ACCOUNT"; Status = "ENABLED"; ETag = $result.ETag
+            Id = $identityId; DisplayName = $name; Email = $null
+            Type = "SERVICE_ACCOUNT"; Status = $status; ETag = $etag
+            AuthMethod = $method; CredentialExpiresAt = $credentialExpiry
         })
     }
 }
@@ -476,7 +586,7 @@ permission-limited screen goes unverified.
 #>
 function Add-SeedCredentials
 {
-    param($Tenant, [string] $Password)
+    param($Tenant, $Dataset, [string] $Password)
 
     $definition = $Tenant.Definition
     $humans = @($Tenant.Identities | Where-Object { $_.Type -eq "PERSON" -and $_.Status -eq "ENABLED" })
@@ -493,15 +603,91 @@ function Add-SeedCredentials
             IdentityId = $identity.Id; DisplayName = $identity.DisplayName
             Email = $identity.Email; Password = $Password
         })
+        $current = Invoke-SeedTenantApi -Tenant $Tenant -Context "password identity after setCredentials" `
+            -Method GET -Route ("/identities/{0}" -f $identity.Id)
+        Assert-SeedNullCredentialExpiry -Item $current.Json -IdentityId $identity.Id `
+            -Context "password credential GET"
     }
 
     $services = @($Tenant.Identities | Where-Object { $_.Type -eq "SERVICE_ACCOUNT" })
     $rotations = [Math]::Min(2, $services.Count)
     for ($i = 0; $i -lt $rotations; $i++)
     {
-        Invoke-SeedTenantApi -Tenant $Tenant -Context "rotateApiKey" -Method POST `
-            -Route ("/identities/{0}:rotateApiKey" -f $services[$i].Id) `
-            -Body @{ expires_in = $script:SeedApiKeyLifetimeSeconds } -AllowStatus @(409, 422) | Out-Null
+        $identity = $services[$i]
+        $oldExpiry = $identity.CredentialExpiresAt
+        $lifetime = $Dataset.CredentialLifetimes[$identity.AuthMethod].RotateSeconds
+        if ($identity.AuthMethod -eq "API_KEY")
+        {
+            $rotated = Invoke-SeedTenantApi -Tenant $Tenant -Context "rotateApiKey" -Method POST `
+                -Route ("/identities/{0}:rotateApiKey" -f $identity.Id) `
+                -Body @{ expires_in = $lifetime }
+            $replacementExpiry = Get-SeedRequiredProperty -Value $rotated.Json -Name "expires_at" `
+                -Context "API-key rotation"
+            $apiKey = Get-SeedRequiredProperty -Value $rotated.Json -Name "api_key" `
+                -Context "API-key rotation"
+            Assert-SeedApiKeyCredential -Tenant $Tenant -ApiKey $apiKey `
+                -Context ("rotated API-key proof [{0}]" -f $Tenant.Key)
+            $rotated.Json.api_key = $null
+            $apiKey = $null
+        }
+        else
+        {
+            $rotated = Invoke-SeedTenantApi -Tenant $Tenant -Context "rotateOauth2ClientSecret" `
+                -Method POST -Route ("/identities/{0}:rotateOauth2ClientSecret" -f $identity.Id) `
+                -Body @{ expires_in = $lifetime }
+            $replacementExpiry = Get-SeedRequiredProperty -Value $rotated.Json `
+                -Name "client_secret_expires_at" -Context "OAuth2 rotation"
+            $clientId = Get-SeedRequiredProperty -Value $rotated.Json -Name "client_id" `
+                -Context "OAuth2 rotation"
+            $clientSecret = Get-SeedRequiredProperty -Value $rotated.Json -Name "client_secret" `
+                -Context "OAuth2 rotation"
+            if ($identity.Status -eq "ENABLED")
+            {
+                Assert-SeedOauth2ClientCredential -ClientId $clientId -ClientSecret $clientSecret `
+                    -Context ("rotated OAuth2 identity {0}" -f $identity.Id)
+            }
+            else
+            {
+                Assert-SeedOauth2ClientCredentialRejected -ClientId $clientId `
+                    -ClientSecret $clientSecret `
+                    -Context ("rotated disabled OAuth2 identity {0}" -f $identity.Id)
+            }
+            $rotated.Json.client_secret = $null
+            $clientSecret = $null
+        }
+
+        $current = Invoke-SeedTenantApi -Tenant $Tenant -Context "identity after credential rotation" -Method GET `
+            -Route ("/identities/{0}" -f $identity.Id)
+        if ($current.Json.status -ne $identity.Status)
+        {
+            throw ("Credential rotation changed lifecycle status for tenant {0}, identity {1}: expected {2}, got {3}." `
+                    -f $Tenant.Key, $identity.Id, $identity.Status, $current.Json.status)
+        }
+        $currentExpiry = Get-SeedRequiredProperty -Value $current.Json `
+            -Name "credential_expires_at" -Context "identity GET after rotation"
+        $currentExpiry = Assert-SeedCredentialExpiry -Expected $replacementExpiry -Actual $currentExpiry `
+            -Method $identity.AuthMethod -IdentityId $identity.Id -Context "GET after rotation"
+        if ([DateTimeOffset]::Parse([string] $oldExpiry) -eq [DateTimeOffset]::Parse([string] $currentExpiry))
+        {
+            throw ("Credential rotation did not replace expiry for identity {0} ({1})." `
+                    -f $identity.Id, $identity.AuthMethod)
+        }
+
+        $history = Invoke-SeedTenantApi -Tenant $Tenant -Context "identity history after credential rotation" `
+            -Method GET -Route ("/identities/{0}/history" -f $identity.Id)
+        $historyExpiries = @($history.Json.items | ForEach-Object { $_.credential_expires_at })
+        $oldFound = @($historyExpiries | Where-Object {
+            $null -ne $_ -and [DateTimeOffset]::Parse([string] $_) -eq [DateTimeOffset]::Parse([string] $oldExpiry)
+        }).Count -gt 0
+        $newFound = @($historyExpiries | Where-Object {
+            $null -ne $_ -and [DateTimeOffset]::Parse([string] $_) -eq [DateTimeOffset]::Parse([string] $currentExpiry)
+        }).Count -gt 0
+        if (-not $oldFound -or -not $newFound)
+        {
+            throw ("Credential history omitted old/new expiry for identity {0} ({1})." `
+                    -f $identity.Id, $identity.AuthMethod)
+        }
+        $identity.CredentialExpiresAt = $currentExpiry
     }
 }
 
@@ -660,7 +846,7 @@ function Invoke-SeedPhaseTenantGraph
         Add-SeedPovs        -Tenant $tenant -Random $random
         Add-SeedShapes      -Tenant $tenant -Random $random
         Add-SeedIdentities  -Tenant $tenant -Dataset $Dataset -Random $random -Password $Password
-        Add-SeedCredentials -Tenant $tenant -Password $Password
+        Add-SeedCredentials -Tenant $tenant -Dataset $Dataset -Password $Password
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
@@ -1323,6 +1509,15 @@ function Export-SeedManifest
                     email = $_.Email
                     password = $_.Password
                     identity_id = $_.IdentityId
+                }
+            })
+            service_accounts = @($tenant.Identities | Where-Object {
+                $_.Type -eq "SERVICE_ACCOUNT"
+            } | ForEach-Object {
+                [ordered]@{
+                    method = $_.AuthMethod
+                    identity_id = $_.Id
+                    credential_expires_at = $_.CredentialExpiresAt
                 }
             })
         })
