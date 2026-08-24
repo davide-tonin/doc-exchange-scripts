@@ -124,7 +124,11 @@ if ($Mode -eq "Full") {
 } else {
     Write-Phase 6 "Provisioning the fixture tenants through tenant init, bootstrap, and Basic login."
 }
-& "$PSScriptRoot\run.ps1" -ServiceRepository $serviceRepositoryPath -Mode $Mode -Environment $Environment
+& "$PSScriptRoot\run.ps1" `
+    -ServiceRepository $serviceRepositoryPath `
+    -DatabaseRepository $DatabaseRepository `
+    -Mode $Mode `
+    -Environment $Environment
 
 $elapsed = $totalStopwatch.Elapsed
 Write-Host ""

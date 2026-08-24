@@ -27,8 +27,8 @@ revision produces the same graph.
 .PARAMETER SkipReset
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
-database must already expose the exact published V001..V053 inventory and identity credential-expiry
-catalog contract or the seed aborts.
+database must already expose the exact published V001..V059 inventory, identity credential-expiry
+contract, and document-attribute/Shape-sharing schema or the seed aborts.
 
 .EXAMPLE
 .\seed-ui.ps1
@@ -151,7 +151,7 @@ WITH migration_contract AS (
       AND c.conname = 'ck__identity__credential_expiry_shape'
 )
 SELECT CONCAT_WS('|',
-    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 53)) FROM migration_contract), FALSE),
+    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 59)) FROM migration_contract), FALSE),
     NOT EXISTS (SELECT 1 FROM de_schema.flyway_schema_history WHERE success = FALSE),
     (SELECT COUNT(*) = 1 FROM column_contract),
     COALESCE((SELECT data_type = 'timestamp with time zone'
@@ -166,18 +166,42 @@ SELECT CONCAT_WS('|',
         'Non-secret current-version credential metadata, independent of identity.expires_at: the exact API-key or OAuth2-service credential expiry, NULL when no expiring credential is represented, and never a replacement for validating the presented signed credential.'
         FROM pg_attribute a
         WHERE a.attrelid = 'de_schema.identity'::regclass
-          AND a.attname = 'credential_expires_at'), FALSE)
+          AND a.attname = 'credential_expires_at'), FALSE),
+    EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'tenant_attribute_definition'
+    ),
+    EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'shape'
+          AND column_name = 'attributes'
+    ),
+    (
+        SELECT COUNT(*) = 2
+        FROM information_schema.columns
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'document'
+          AND column_name IN ('shape_version_id', 'attributes')
+    ),
+    EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'shape_share'
+    )
 );
 "@ | Out-String).Trim()
 
-if ($databaseContractState -ne 't|t|t|t|t|t|t')
+if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t')
 {
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
-        "'t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway clean/migrate " +
-        "rebuilds exact V001..V053 with identity.credential_expires_at and " +
-        "ck__identity__credential_expiry_shape before the service or UI reads identities.")
+        "'t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
+        "clean/migrate rebuilds exact V001..V059 with identity credential expiry, tenant " +
+        "attribute definitions, immutable Shape snapshots, exact Document Shape ids/attributes, " +
+        "and explicit Shape shares before the service or UI reads the database.")
 }
-Write-SeedStep "Published database contract V001..V053 with credential expiry is exact"
+Write-SeedStep "Published database contract V001..V059 with credential expiry and feature schema is exact"
 
 # --- Phases 1-8 ---------------------------------------------------------------------------------
 

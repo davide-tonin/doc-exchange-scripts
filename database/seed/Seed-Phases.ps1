@@ -210,7 +210,10 @@ function Invoke-SeedPhaseTenants
             PublishedAddresses = New-Object System.Collections.ArrayList
             Roles           = New-Object System.Collections.ArrayList
             Povs            = New-Object System.Collections.ArrayList
+            AttributeDefinitions = New-Object System.Collections.ArrayList
             Shapes          = New-Object System.Collections.ArrayList
+            ShapeVersions   = New-Object System.Collections.ArrayList
+            ShapeShares     = New-Object System.Collections.ArrayList
             Identities      = New-Object System.Collections.ArrayList
             Groups          = New-Object System.Collections.ArrayList
             Credentialed    = New-Object System.Collections.ArrayList
@@ -330,20 +333,84 @@ function Add-SeedRoles
     }
 }
 
+function Add-SeedTenantAttributeDefinitions
+{
+    param($Tenant)
+
+    $target = [int] $Tenant.Definition.TenantAttributeDefinitions
+    if ($target -lt 0 -or $target -gt 2)
+    {
+        throw "Tenant '$($Tenant.Key)' requested $target attribute definitions; expected zero to two."
+    }
+
+    for ($i = 0; $i -lt $target; $i++)
+    {
+        $template = $script:SeedTenantAttributeDefinitionCatalog[$i]
+        $enumValues = $null
+        if ($null -ne $template.EnumValues) { $enumValues = @($template.EnumValues) }
+        $body = [ordered]@{
+            key         = $template.Key
+            kind        = $template.Kind
+            enum_values = $enumValues
+            required    = [bool] $template.Required
+            nullable    = [bool] $template.Nullable
+        }
+        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "tenant attribute definition" `
+            -Method POST -Route "/attribute-definitions/" -Body $body -AllowStatus @(409, 422)
+        if (-not $result.Ok)
+        {
+            [void] $Tenant.CapHits.Add("attribute-definition=$($result.Status)")
+            break
+        }
+
+        [void] $Tenant.AttributeDefinitions.Add([pscustomobject]@{
+            StableId  = $result.Json.stable_id
+            VersionId = $result.Json.version_id
+            Key       = $template.Key
+            Kind      = $template.Kind
+            EnumValues = $enumValues
+            Required  = [bool] $template.Required
+            Nullable  = [bool] $template.Nullable
+            ETag      = $result.ETag
+        })
+    }
+
+    if ($Tenant.AttributeDefinitions.Count -ne $target)
+    {
+        throw ("Tenant '{0}' created {1}/{2} attribute definitions." -f `
+            $Tenant.Key, $Tenant.AttributeDefinitions.Count, $target)
+    }
+}
+
 function New-SeedPovFilter
 {
-    param($Template)
+    param($Template, $Tenant, [int] $Ordinal)
 
     $conditions = New-Object System.Collections.ArrayList
-    if ($Template.Contains("ShapePrefix"))
+    if ($Template.Contains("UseExactShape") -and $Template.UseExactShape)
     {
-        [void] $conditions.Add(@{ field = "doc_shape"; op = "startswith"; value = $Template.ShapePrefix })
+        if ($Tenant.ShapeVersions.Count -eq 0)
+        {
+            throw "POV '$($Template.Name)' requires an owned exact Shape version."
+        }
+        $shapeVersion = $Tenant.ShapeVersions[$Ordinal % $Tenant.ShapeVersions.Count]
+        [void] $conditions.Add([ordered]@{
+            field = "doc_shape_version_id"; op = "eq"; value = $shapeVersion.Id
+        })
     }
-    if ($Template.Contains("SubjectPresent") -and $Template.SubjectPresent)
+    if ($Template.Contains("AttributeOp"))
     {
-        [void] $conditions.Add(@{ not = @{ field = "doc_subject"; op = "is_null" } })
+        $leaf = [ordered]@{
+            attribute = $Template.AttributeKey
+            op = $Template.AttributeOp
+        }
+        if ($Template.AttributeOp -in @("eq", "in"))
+        {
+            $leaf["value"] = $Template.AttributeValue
+        }
+        [void] $conditions.Add($leaf)
     }
-    return @{ and = $conditions.ToArray() }
+    return [ordered]@{ and = $conditions.ToArray() }
 }
 
 function Add-SeedPovs
@@ -366,14 +433,67 @@ function Add-SeedPovs
             from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
             to_datetime   = (Get-SeedIsoNow -AddMonths 12)
             tenant_role   = $template.TenantRole
-            filter        = (New-SeedPovFilter $template)
+            filter        = (New-SeedPovFilter -Template $template -Tenant $Tenant -Ordinal $i)
         }
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
             -Route "/povs/" -Body $body -AllowStatus @(409, 422)
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
         [void] $Tenant.Povs.Add([pscustomobject]@{
             Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
+            Filter = $body.filter
         })
+    }
+}
+
+function New-SeedShapeBody
+{
+    param($Tenant, $Template, [string] $Name, [int] $Revision = 0)
+
+    $tenantBindings = @()
+    foreach ($definition in $Tenant.AttributeDefinitions)
+    {
+        $tenantBindings += [ordered]@{
+            key    = $definition.Key
+            source = "MANUAL"
+        }
+    }
+
+    $purposeValues = @("STANDARD", "EXPRESS", "AUDIT")
+    if ($Revision -gt 0) { $purposeValues += ("REVISION_{0}" -f $Revision) }
+    $localAttributes = @(
+        [ordered]@{
+            key         = "document_no"
+            kind        = "STRING"
+            enum_values = $null
+            required    = $true
+            nullable    = $false
+            source      = "JSON_POINTER"
+            pointer     = $Template.AttributePointer
+        },
+        [ordered]@{
+            key         = "purpose"
+            kind        = "ENUM"
+            enum_values = $purposeValues
+            required    = $true
+            nullable    = $false
+            source      = "MANUAL"
+        },
+        [ordered]@{
+            key         = "comment"
+            kind        = "STRING"
+            enum_values = $null
+            required    = $false
+            nullable    = $true
+            source      = "MANUAL"
+        }
+    )
+
+    return [ordered]@{
+        name                      = $Name
+        description               = $Template.Description
+        schema                    = $Template.Schema
+        tenant_attribute_bindings = $tenantBindings
+        attributes                = $localAttributes
     }
 }
 
@@ -383,17 +503,44 @@ function Add-SeedShapes
 
     $definition = $Tenant.Definition
     $catalog = $script:SeedShapeCatalog
-    for ($i = 0; $i -lt $definition.Shapes; $i++)
+    $targetVersionCount = [int] $definition.Shapes
+    if ($targetVersionCount -eq 0) { return }
+
+    # Keep two revisions on up to three early lineages while treating the configured Shape volume
+    # as the service's persisted-version quota, not a distinct-lineage count.
+    $lineageCount = if ($targetVersionCount -ge 9)
+    {
+        $targetVersionCount - 6
+    }
+    else
+    {
+        [int] [Math]::Ceiling($targetVersionCount / 3.0)
+    }
+    $revisionBudget = $targetVersionCount - $lineageCount
+
+    for ($i = 0; $i -lt $lineageCount; $i++)
     {
         $template = $catalog[$i % $catalog.Count]
         $name = $template.Name
         if ($i -ge $catalog.Count) { $name = "{0} {1}" -f $template.Name, ([Math]::Floor($i / $catalog.Count) + 1) }
 
-        $body = @{ name = $name; description = $template.Description; schema = $template.Schema }
+        $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape" -Method POST `
             -Route "/shapes/" -Body $body -AllowStatus @(409, 422)
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("shape=$($result.Status)"); break }
 
+        $versions = New-Object System.Collections.ArrayList
+        $createdVersion = [pscustomobject]@{
+            Id         = $result.Json.version_id
+            StableId   = $result.Json.id
+            Version    = $result.Json.version
+            Name       = $name
+            TemplateName = $template.Name
+            Attributes = @($result.Json.attributes)
+            ETag       = $result.ETag
+        }
+        [void] $versions.Add($createdVersion)
+        [void] $Tenant.ShapeVersions.Add($createdVersion)
         $shape = [pscustomobject]@{
             # Shape item endpoints take the ROW/version id. `id` is the stable lineage id and
             # deliberately fails the ROW checksum used by @ValidObfuscatedId.
@@ -404,22 +551,46 @@ function Add-SeedShapes
             Version        = $result.Json.version
             TemplateName   = $template.Name
             ETag           = $result.ETag
+            Attributes     = @($result.Json.attributes)
+            Versions       = $versions
         }
         [void] $Tenant.Shapes.Add($shape)
 
-        # Revise the first three lineages so the version picker has something to pick.
-        if ($i -lt 3)
+        $revisionCount = 0
+        if ($i -lt 3 -and $revisionBudget -gt 0)
         {
-            $revisions = 3 - $i
-            for ($r = 0; $r -lt $revisions; $r++)
-            {
-                $revised = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape revise" -Method PUT `
-                    -Route ("/shapes/{0}" -f $shape.Id) -Body $body -AllowStatus @(409)
-                if (-not $revised.Ok) { break }
-                $shape.Id = $revised.Json.version_id
-                $shape.Version = $revised.Json.version
-            }
+            $revisionCount = [int] [Math]::Min(2, $revisionBudget)
         }
+        for ($r = 0; $r -lt $revisionCount; $r++)
+        {
+            $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name -Revision ($r + 1)
+            $revised = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape revise" -Method PUT `
+                -Route ("/shapes/{0}" -f $shape.Id) -Body $body -AllowStatus @(409, 422)
+            if (-not $revised.Ok) { throw "Shape revise failed for '$name' with status $($revised.Status)." }
+
+            $revisedVersion = [pscustomobject]@{
+                Id         = $revised.Json.version_id
+                StableId   = $revised.Json.id
+                Version    = $revised.Json.version
+                Name       = $name
+                TemplateName = $template.Name
+                Attributes = @($revised.Json.attributes)
+                ETag       = $revised.ETag
+            }
+            [void] $versions.Add($revisedVersion)
+            [void] $Tenant.ShapeVersions.Add($revisedVersion)
+            $shape.Id = $revised.Json.version_id
+            $shape.Version = $revised.Json.version
+            $shape.ETag = $revised.ETag
+            $shape.Attributes = @($revised.Json.attributes)
+            $revisionBudget--
+        }
+    }
+
+    if ($Tenant.ShapeVersions.Count -ne $targetVersionCount)
+    {
+        throw ("Tenant '{0}' created {1}/{2} persisted Shape versions." -f `
+            $Tenant.Key, $Tenant.ShapeVersions.Count, $targetVersionCount)
     }
 }
 
@@ -710,6 +881,19 @@ function Add-SeedLocalGrants
     $povs = @($Tenant.Povs)
     if ($roles.Count -eq 0 -and $povs.Count -eq 0) { return }
 
+    # The phase-8 queue probes authenticate as the bootstrap admin. Assign every custom POV to that
+    # identity so each exact Shape/attribute program is evaluated without changing its default POV.
+    foreach ($pov in $povs)
+    {
+        $adminPovGrant = Invoke-SeedTenantApi -Tenant $Tenant -Context "admin pov" -Method PUT `
+            -Route ("/identities/{0}/povs/{1}" -f $Tenant.AdminIdentityId, $pov.Id) `
+            -Body @{} -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428)
+        if (-not $adminPovGrant.Ok)
+        {
+            throw "Admin POV grant unexpectedly failed for tenant $($Tenant.Key), POV $($pov.Id)."
+        }
+    }
+
     # The bootstrap admin already has its Admin role and is not present in Tenant.Identities.
     # Keep at most 20% of the tenant's total identities role-less; integer rounding therefore
     # favours assigning a role. Shuffle deterministically so role-less fixtures are not always
@@ -835,7 +1019,7 @@ function Invoke-SeedPhaseTenantGraph
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 3/8 - per-tenant graph (aliases, roles, POVs, shapes, identities, grants, groups)"
+    Write-SeedPhase "Phase 3/8 - per-tenant graph (aliases, roles, attributes, shapes, POVs, identities, grants, groups)"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
@@ -843,16 +1027,18 @@ function Invoke-SeedPhaseTenantGraph
 
         Add-SeedAliases     -Tenant $tenant -Random $random
         Add-SeedRoles       -Tenant $tenant -Random $random
-        Add-SeedPovs        -Tenant $tenant -Random $random
+        Add-SeedTenantAttributeDefinitions -Tenant $tenant
         Add-SeedShapes      -Tenant $tenant -Random $random
+        Add-SeedPovs        -Tenant $tenant -Random $random
         Add-SeedIdentities  -Tenant $tenant -Dataset $Dataset -Random $random -Password $Password
         Add-SeedCredentials -Tenant $tenant -Dataset $Dataset -Password $Password
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
-        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} povs {3,-4} shapes {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
-            $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.Povs.Count, `
-            $tenant.Shapes.Count, $tenant.Identities.Count, $tenant.Groups.Count, $tenant.CapHits.Count)
+        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} povs {4,-4} shape-versions {5,-3} identities {6,-4} groups {7,-4} caps-hit {8}" -f `
+            $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.AttributeDefinitions.Count, `
+            $tenant.Povs.Count, $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
+            $tenant.Groups.Count, $tenant.CapHits.Count)
     }
 }
 
@@ -942,6 +1128,91 @@ SELECT 1 FROM de_schema.fn_alias_transition(
 # Phase 5 - cross-tenant
 # ---------------------------------------------------------------------------------------------
 
+function Add-SeedShapeShares
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenants,
+        [Parameter(Mandatory = $true)] $Dataset
+    )
+
+    $records = New-Object System.Collections.ArrayList
+    foreach ($fixture in $Dataset.ShapeShares)
+    {
+        if (-not $Tenants.Contains($fixture.Owner) -or -not $Tenants.Contains($fixture.Grantee))
+        {
+            throw "Shape-share fixture references a missing tenant: $($fixture.Owner) -> $($fixture.Grantee)."
+        }
+        $owner = $Tenants[$fixture.Owner]
+        $grantee = $Tenants[$fixture.Grantee]
+        if ($owner.ShapeVersions.Count -eq 0)
+        {
+            throw "Shape-share owner '$($fixture.Owner)' has no exact Shape versions."
+        }
+
+        $ordinal = [int] $fixture.VersionOrdinal
+        if ($ordinal -lt 0) { $ordinal = $owner.ShapeVersions.Count - 1 }
+        if ($ordinal -lt 0 -or $ordinal -ge $owner.ShapeVersions.Count)
+        {
+            throw ("Shape-share ordinal {0} is outside owner '{1}' version inventory {2}." -f `
+                $fixture.VersionOrdinal, $fixture.Owner, $owner.ShapeVersions.Count)
+        }
+        $shapeVersion = $owner.ShapeVersions[$ordinal]
+        $route = "/shapes/{0}/shares/{1}" -f $shapeVersion.Id, $grantee.TenantId
+        $created = Invoke-SeedTenantApi -Tenant $owner -Context "shape share" -Method PUT `
+            -Route $route -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 428)
+
+        $expectsConflict = $fixture.Contains("ExpectedConflict") -and [bool] $fixture.ExpectedConflict
+        if ($expectsConflict)
+        {
+            if ($created.Ok -or $created.Status -ne 409)
+            {
+                throw ("Self Shape-share fixture expected 409 but received {0}." -f $created.Status)
+            }
+            [void] $records.Add([pscustomobject]@{
+                Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+                OwnerKey = $owner.Key; GranteeKey = $grantee.Key
+                ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
+                ShapeVersion = $shapeVersion.Version; Status = "REJECTED_SELF_SHARE"
+                ExpectedConflict = $true; ETag = $null
+            })
+            continue
+        }
+        if (-not $created.Ok)
+        {
+            throw ("Shape share {0} -> {1} for {2} failed with status {3}." -f `
+                $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $created.Status)
+        }
+
+        $current = $created
+        $status = "ENABLED"
+        if ($fixture.Status -eq "DISABLED")
+        {
+            $current = Invoke-SeedTenantApi -Tenant $owner -Context "shape share disable" `
+                -Method PATCH -Route ("{0}/status" -f $route) -Body @{ status = "DISABLED" } `
+                -Header @{ "If-Match" = $created.ETag } -AllowStatus @(409, 412, 422, 428)
+            if (-not $current.Ok)
+            {
+                throw ("Shape share disable {0} -> {1} for {2} failed with status {3}." -f `
+                    $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $current.Status)
+            }
+            $status = "DISABLED"
+        }
+
+        $record = [pscustomobject]@{
+            Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+            OwnerKey = $owner.Key; GranteeKey = $grantee.Key
+            ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
+            ShapeVersion = $shapeVersion.Version; Status = $status
+            ExpectedConflict = $false; ETag = $current.ETag
+        }
+        [void] $owner.ShapeShares.Add($record)
+        [void] $records.Add($record)
+        Write-SeedStep ("shape {0} v{1} {2} -> {3} ({4})" -f `
+            $shapeVersion.Name, $shapeVersion.Version, $fixture.Owner, $fixture.Grantee, $status)
+    }
+    return $records
+}
+
 function Invoke-SeedPhaseCrossTenant
 {
     param(
@@ -950,9 +1221,14 @@ function Invoke-SeedPhaseCrossTenant
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 5/8 - cross-tenant shares, foreign grants and party groups"
+    Write-SeedPhase "Phase 5/8 - exact Shape shares, identity shares, foreign grants and party groups"
     $random = New-SeedRandom ($Seed + 977)
     $records = New-Object System.Collections.ArrayList
+
+    foreach ($record in @(Add-SeedShapeShares -Tenants $Tenants -Dataset $Dataset))
+    {
+        [void] $records.Add($record)
+    }
 
     foreach ($share in $Dataset.Shares)
     {
@@ -1029,6 +1305,7 @@ function Invoke-SeedPhaseCrossTenant
             -Route "/identity-share-discovery" -AllowStatus @(403, 404) | Out-Null
 
         [void] $records.Add([pscustomobject]@{
+            Kind = "IDENTITY"
             Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
             Identity = $subjectName; Role = $grantedRole; Pov = $grantedPov
             OwnerStatus = $share.OwnerStatus
@@ -1175,6 +1452,45 @@ function New-SeedDocumentPayload
     }
 }
 
+function New-SeedDocumentAttributes
+{
+    param(
+        [Parameter(Mandatory = $true)] $ShapeVersion,
+        [Parameter(Mandatory = $true)] [int] $Ordinal
+    )
+
+    $snapshotKeys = @{}
+    foreach ($definition in @($ShapeVersion.Attributes))
+    {
+        $snapshotKeys[[string] $definition.key] = $definition
+    }
+    if (-not $snapshotKeys.ContainsKey("purpose") -or
+        -not $snapshotKeys.ContainsKey("document_no"))
+    {
+        throw "Exact Shape version '$($ShapeVersion.Id)' lacks the required seed attribute snapshot."
+    }
+
+    # Keys are inserted in frozen ASCII order. `document_no` is deliberately absent: its value is
+    # inferred from the payload through the exact version's JSON pointer.
+    $attributes = [ordered]@{}
+    if ($snapshotKeys.ContainsKey("channel"))
+    {
+        if ($Ordinal % 3 -eq 0) { $attributes["channel"] = $null }
+        elseif ($Ordinal % 3 -eq 1) { $attributes["channel"] = "API" }
+    }
+    if ($snapshotKeys.ContainsKey("comment"))
+    {
+        if ($Ordinal % 4 -eq 0) { $attributes["comment"] = $null }
+        elseif ($Ordinal % 4 -eq 1) { $attributes["comment"] = "Seed note $Ordinal" }
+    }
+    $attributes["purpose"] = @("STANDARD", "EXPRESS", "AUDIT")[$Ordinal % 3]
+    if ($snapshotKeys.ContainsKey("region") -and $Ordinal % 2 -eq 0)
+    {
+        $attributes["region"] = $(if ($Ordinal % 4 -eq 0) { "EU" } else { "NON_EU" })
+    }
+    return $attributes
+}
+
 function Invoke-SeedDocumentChunk
 {
     param(
@@ -1188,11 +1504,10 @@ function Invoke-SeedDocumentChunk
 
     Add-Type -AssemblyName System.Net.Http
     $random = New-SeedRandom ($Seed + 4231 + $Tenant.Key.GetHashCode() + ($StartOrdinal * 7919))
-    $subjects = @(
-        "Fattura mese corrente", "Ordine urgente", "Spedizione confermata",
-        "Documenti doganali allegati", "Sollecito pagamento", "Conferma consegna",
-        "Rilascio lotto", "Comunicazione di servizio", $null
-    )
+    if ($Tenant.ShapeVersions.Count -eq 0 -and $Count -gt 0)
+    {
+        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an owned exact Shape version."
+    }
     $recipientPool = New-Object System.Collections.ArrayList
     $weights = $Dataset.TrafficWeights[$Tenant.Key]
     foreach ($otherKey in $weights.Keys)
@@ -1222,8 +1537,9 @@ function Invoke-SeedDocumentChunk
         for ($i = 0; $i -lt $Count; $i++)
         {
             $ordinal = $StartOrdinal + $i + 1
-            $shape = $Tenant.Shapes[$random.Next(0, $Tenant.Shapes.Count)]
-            $shapeRef = "{0}:{1}" -f $shape.NormalizedName, $shape.Version
+            # Cycle across the retained exact-version inventory so old immutable snapshots are
+            # exercised deterministically instead of always sending with the current lineage head.
+            $shapeVersion = $Tenant.ShapeVersions[($ordinal - 1) % $Tenant.ShapeVersions.Count]
 
         $recipientCount = 1
         $roll = $random.Next(0, 100)
@@ -1256,18 +1572,19 @@ function Invoke-SeedDocumentChunk
             }
         }
 
-        $body = @{
+        $data = New-SeedDocumentPayload -TemplateName $shapeVersion.TemplateName `
+            -Random $random -Ordinal $ordinal
+        $body = [ordered]@{
             recipients         = $recipients.ToArray()
             cc                 = $cc.ToArray()
-            shape              = $shapeRef
-            data               = (New-SeedDocumentPayload -TemplateName $shape.TemplateName -Random $random -Ordinal $ordinal)
+            shape_version_id   = $shapeVersion.Id
+            attributes         = (New-SeedDocumentAttributes -ShapeVersion $shapeVersion -Ordinal $ordinal)
+            data               = $data
             # Volume fixtures must persist. Strict guarantees intentionally reject unresolved
             # party lines and create no UI-visible row; those failure contracts belong in API
             # tests, while BEST_EFFORT preserves the resolved/unresolved line detail on a document.
             delivery_guarantee = "BEST_EFFORT"
         }
-        $subject = $subjects[$random.Next(0, $subjects.Count)]
-        if ($subject) { $body["subject"] = $subject }
 
             $md5 = [Security.Cryptography.MD5]::Create()
             try
@@ -1437,6 +1754,17 @@ function Invoke-SeedPhaseReads
         }
 
         $tenant.AccessToken = Get-SeedAccessToken -Email $tenant.Email -Password $Password
+        foreach ($pov in @($tenant.Povs))
+        {
+            $povId = [Uri]::EscapeDataString([string] $pov.Id)
+            $probe = Invoke-SeedTenantApi -Tenant $tenant -Context "seeded pov queue probe" `
+                -Method GET -Route ("/documents/?pov={0}&advance_cursor=false" -f $povId)
+            if ($null -eq $probe.Json -or -not $probe.Json.PSObject.Properties["pov_id"] -or
+                [string] $probe.Json.pov_id -ne [string] $pov.Id)
+            {
+                throw "Queue probe for tenant '$key' did not preserve POV id '$($pov.Id)'."
+            }
+        }
         # The high-volume tenants exercise different amounts of genuine cursor movement. Other
         # readable tenants only peek, while the every-third set above remains completely untouched.
         # There is no client cursor query parameter on this endpoint.
@@ -1497,12 +1825,35 @@ function Export-SeedManifest
                 aliases = $tenant.Aliases.Count + 1
                 roles = $tenant.Roles.Count + 2
                 povs = $tenant.Povs.Count + 1
-                shapes = $tenant.Shapes.Count
+                shapes = $tenant.ShapeVersions.Count
+                shape_lineages = $tenant.Shapes.Count
+                tenant_attribute_definitions = $tenant.AttributeDefinitions.Count
+                shape_shares = $tenant.ShapeShares.Count
                 identities = $tenant.Identities.Count + 1
                 groups = $tenant.Groups.Count
             }
             cap_refusals    = @($tenant.CapHits)
             published_addresses = @($tenant.PublishedAddresses)
+            attribute_definitions = @($tenant.AttributeDefinitions | ForEach-Object {
+                [ordered]@{
+                    stable_id = $_.StableId
+                    version_id = $_.VersionId
+                    key = $_.Key
+                    kind = $_.Kind
+                    enum_values = $_.EnumValues
+                    required = $_.Required
+                    nullable = $_.Nullable
+                }
+            })
+            shape_versions = @($tenant.ShapeVersions | ForEach-Object {
+                [ordered]@{
+                    id = $_.Id
+                    stable_id = $_.StableId
+                    version = $_.Version
+                    name = $_.Name
+                    template = $_.TemplateName
+                }
+            })
             credentialed_identities = @($tenant.Credentialed | ForEach-Object {
                 [ordered]@{
                     display_name = $_.DisplayName
