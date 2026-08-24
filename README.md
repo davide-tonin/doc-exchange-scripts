@@ -63,6 +63,13 @@ count. `-Scale Fast` gives the same shape with a sixth of the rows; `-Seed` make
 reproducible. Implementation lives in `database\seed\`; the dataset rationale is in the service
 repo at `docs\UI_SEED_DATASET.md`.
 
+Service accounts alternate API-key and OAuth2 client-credential methods. When a tenant has at
+least two, the second OAuth2 account is disabled before the credential phase. The seeder rotates
+both methods through the public API and reads their authoritative expiry metadata back, failing
+the run if rotation is rejected, history loses the predecessor expiry, or the disabled account's
+lifecycle state changes. Enabled replacements authenticate once; the disabled OAuth2 replacement
+must receive `invalid_client`.
+
 ## Postman E2E and UI development
 
 ```powershell

@@ -1,5 +1,6 @@
 param(
     [string] $ServiceRepository = "C:\\Users\\DavideTonin\\IdeaProjects\\doc-exchange-service",
+    [string] $DatabaseRepository = "C:\\Users\\DavideTonin\\DataGripProjects\\doc-exchange-db",
     [Parameter(Mandatory = $true)]
     [ValidateSet("Provision", "ResumeProvision", "Smoke", "ResumeSmoke", "Full", "SeedPlayground")]
     [string] $Mode,
@@ -67,7 +68,8 @@ function Initialize-RunState {
         "public_invalid_document_idempotency_key",
         "internal_invalid_document_idempotency_key",
         "public_undeliverable_document_idempotency_key",
-        "internal_undeliverable_document_idempotency_key"
+        "internal_undeliverable_document_idempotency_key",
+        "public_claim_document_idempotency_key"
     )) {
         Set-EnvironmentValue $key ""
     }
@@ -95,18 +97,20 @@ function Normalize-Token([string] $InputValue, [string] $Parameter) {
 function Invoke-Newman(
     [string] $Collection,
     [string[]] $Folders,
-    [string] $RunName
+    [string] $RunName,
+    [switch] $JunitOnly
 ) {
     New-Item -ItemType Directory -Force -Path $runtimeDirectory | Out-Null
     $exportedEnvironment = Join-Path $runtimeDirectory "$RunName.environment.json"
     $junitReport = Join-Path $runtimeDirectory "$RunName.junit.xml"
+    $reporters = if ($JunitOnly) { "junit" } else { "cli,junit" }
     $arguments = @(
         "run", $Collection,
         "--environment", $environmentPath,
         "--export-environment", $exportedEnvironment,
         "--delay-request", (Get-EnvironmentValue "request_delay_ms"),
         "--bail", "failure",
-        "--reporters", "cli,junit",
+        "--reporters", $reporters,
         "--reporter-junit-export", $junitReport
     )
     foreach ($folder in $Folders) {
@@ -139,8 +143,14 @@ function Invoke-Newman(
 function Invoke-Provision {
     Invoke-Newman $e2eCollection @("000 Internal Tenant Init") "provision-init"
 
-    $primaryToken = Read-Host "Paste the primary tenant init token or complete link"
-    $peerToken = Read-Host "Paste the peer tenant init token or complete link"
+    $primaryToken = Get-EnvironmentValue "primary_init_token"
+    $peerToken = Get-EnvironmentValue "peer_init_token"
+    if ([string]::IsNullOrWhiteSpace($primaryToken)) {
+        $primaryToken = Read-Host "Paste the primary tenant init token or complete link"
+    }
+    if ([string]::IsNullOrWhiteSpace($peerToken)) {
+        $peerToken = Read-Host "Paste the peer tenant init token or complete link"
+    }
     Set-EnvironmentValue "primary_init_token" (Normalize-Token $primaryToken "init_token") "secret"
     Set-EnvironmentValue "peer_init_token" (Normalize-Token $peerToken "init_token") "secret"
 
@@ -153,17 +163,23 @@ function Invoke-ProvisionBootstrapAndAuth {
             throw "Postman secret '$key' is empty. Run Provision first and paste both emailed tokens."
         }
     }
-    Invoke-Newman $e2eCollection @("001 Internal Tenant Bootstrap") "provision-bootstrap"
+    Invoke-Newman $e2eCollection @("001 Internal Tenant Bootstrap") "provision-bootstrap" `
+        -JunitOnly
     Invoke-Newman $e2eCollection @("002 Internal Auth") "provision-auth"
     Select-PrimaryPlaygroundTenant
 }
 
-function Invoke-Smoke {
+function Invoke-SmokeWithClaim {
     Initialize-RunState
-    Invoke-SmokeFolders
+    Invoke-SmokeFolders -ExcludeCleanup
+    & "$PSScriptRoot\claim-smoke.ps1" `
+        -ServiceRepository $repoRoot `
+        -DatabaseRepository $DatabaseRepository `
+        -Environment $Environment
+    Invoke-Newman $e2eCollection @("900 Cleanup") "smoke-cleanup"
 }
 
-function Invoke-SmokeFolders([string] $FromFolder) {
+function Invoke-SmokeFolders([string] $FromFolder, [switch] $ExcludeCleanup) {
     $collection = Get-Content -LiteralPath $e2eCollection -Raw -Encoding UTF8 | ConvertFrom-Json
     $folders = @($collection.item.name | Where-Object {
         $_ -notmatch "^000 " -and
@@ -178,7 +194,10 @@ function Invoke-SmokeFolders([string] $FromFolder) {
         }
         $folders = @($folders[$startIndex..($folders.Count - 1)])
     }
-    Invoke-Newman $e2eCollection $folders "smoke"
+    if ($ExcludeCleanup) {
+        $folders = @($folders | Where-Object { $_ -ne "900 Cleanup" })
+    }
+    Invoke-Newman $e2eCollection $folders "smoke" -JunitOnly
 }
 
 if (-not (Test-Path -LiteralPath $environmentPath)) {
@@ -207,7 +226,7 @@ switch ($Mode) {
         Invoke-ProvisionBootstrapAndAuth
     }
     "Smoke" {
-        Invoke-Smoke
+        Invoke-SmokeWithClaim
     }
     "ResumeSmoke" {
         if ([string]::IsNullOrWhiteSpace($StartFolder)) {
@@ -220,7 +239,7 @@ switch ($Mode) {
             [string]::IsNullOrWhiteSpace((Get-EnvironmentValue "peer_alias"))) {
             Invoke-Provision
         }
-        Invoke-Smoke
+        Invoke-SmokeWithClaim
 
         Invoke-Newman $e2eCollection @("119 Interactive Password Reset") "password-reset-request"
         $resetToken = Read-Host "Paste the newest password reset token or complete link"

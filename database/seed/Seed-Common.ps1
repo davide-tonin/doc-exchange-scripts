@@ -232,6 +232,100 @@ function Get-SeedAccessToken
 
 <#
 .SYNOPSIS
+Proves an application-issued OAuth2 client credential without retaining its bearer token.
+
+.DESCRIPTION
+The raw client secret remains in this call frame only. Neither it nor the returned access token is
+written to the seed manifest, console, environment, or caller-owned state.
+#>
+function Assert-SeedOauth2ClientCredential
+{
+    param(
+        [Parameter(Mandatory = $true)] [string] $ClientId,
+        [Parameter(Mandatory = $true)] [string] $ClientSecret,
+        [Parameter(Mandatory = $true)] [string] $Context
+    )
+
+    $pair = "{0}:{1}" -f $ClientId, $ClientSecret
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+    $headers = @{
+        "Accept" = "application/json"
+        "Authorization" = "Basic $encoded"
+    }
+    try
+    {
+        $script:SeedStats.Requests++
+        $response = Invoke-WebRequest -Uri "$script:SeedBaseUrl/v1/oauth2/token" -Method POST `
+            -Headers $headers -Body ([Text.Encoding]::UTF8.GetBytes("grant_type=client_credentials")) `
+            -ContentType "application/x-www-form-urlencoded" -UseBasicParsing -TimeoutSec 60 `
+            -ErrorAction Stop
+        $body = $response.Content | ConvertFrom-Json
+        if ([string]::IsNullOrWhiteSpace($body.access_token) -or $body.token_type -ne "Bearer")
+        {
+            throw "OAuth2 token response did not contain the expected access-only bearer contract."
+        }
+    }
+    catch
+    {
+        $script:SeedStats.Failures++
+        throw ("OAuth2 credential proof failed for {0}." -f $Context)
+    }
+}
+
+<#
+.SYNOPSIS
+Proves a disabled OAuth2 identity cannot mint a token with its otherwise well-formed replacement.
+#>
+function Assert-SeedOauth2ClientCredentialRejected
+{
+    param(
+        [Parameter(Mandatory = $true)] [string] $ClientId,
+        [Parameter(Mandatory = $true)] [string] $ClientSecret,
+        [Parameter(Mandatory = $true)] [string] $Context
+    )
+
+    $pair = "{0}:{1}" -f $ClientId, $ClientSecret
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+    try
+    {
+        $script:SeedStats.Requests++
+        Invoke-WebRequest -Uri "$script:SeedBaseUrl/v1/oauth2/token" -Method POST `
+            -Headers @{ "Accept" = "application/json"; "Authorization" = "Basic $encoded" } `
+            -Body ([Text.Encoding]::UTF8.GetBytes("grant_type=client_credentials")) `
+            -ContentType "application/x-www-form-urlencoded" -UseBasicParsing -TimeoutSec 60 `
+            -ErrorAction Stop | Out-Null
+        throw "Disabled OAuth2 credential unexpectedly minted a token."
+    }
+    catch
+    {
+        $response = $_.Exception.Response
+        $status = if ($null -ne $response) { [int] $response.StatusCode } else { 0 }
+        $body = Read-SeedErrorBody $_.Exception
+        if ($status -eq 401 -and $body -match 'invalid_client') { return }
+        $script:SeedStats.Failures++
+        throw ("Disabled OAuth2 credential rejection proof failed for {0}." -f $Context)
+    }
+}
+
+<#
+.SYNOPSIS
+Proves an issued public API key against the key-only alias lookup without retaining it.
+#>
+function Assert-SeedApiKeyCredential
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenant,
+        [Parameter(Mandatory = $true)] [string] $ApiKey,
+        [Parameter(Mandatory = $true)] [string] $Context
+    )
+
+    $alias = [Uri]::EscapeDataString([string] $Tenant.CanonicalAlias)
+    Invoke-SeedApi -Context $Context -Method GET -Path ("/v1/aliases/{0}" -f $alias) `
+        -Header @{ "X-Api-Key" = $ApiKey } | Out-Null
+}
+
+<#
+.SYNOPSIS
 Tenant-scoped public-plane call. The wildcard segment of /v1/tenants/*/... is the tenant's
 canonical alias.
 #>

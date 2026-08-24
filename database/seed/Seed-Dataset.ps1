@@ -7,7 +7,7 @@
 Set-StrictMode -Version 2.0
 
 # Service-side caps the volumes are aimed at (AliasValidator, IdentityValidator, RoleValidator,
-# PovValidator, GroupValidator, ShapeValidator). Kept here so a drift shows up as a failed
+# PovValidator, GroupValidator, Shape write invariant). Kept here so a drift shows up as a failed
 # cap fixture rather than a silent nothing.
 $script:SeedCaps = @{
     Aliases    = 25
@@ -15,7 +15,7 @@ $script:SeedCaps = @{
     Roles      = 100
     Povs       = 100
     Groups     = 100
-    Shapes     = 50
+    Shapes     = 100
 }
 
 $script:SeedGivenNames = @(
@@ -65,16 +65,30 @@ $script:SeedRoleCatalog = @(
 )
 
 $script:SeedPovCatalog = @(
-    @{ Name = "Inbox - tutti";                   Description = "Tutti i documenti ricevuti.";                        TenantRole = "RECIPIENT"; Months = 36 },
-    @{ Name = "Inbox - fatture";                 Description = "Solo fatture ricevute.";                             TenantRole = "RECIPIENT"; Months = 24; ShapePrefix = "fattura" },
-    @{ Name = "Dichiarazioni doganali";          Description = "Documenti doganali ricevuti.";                       TenantRole = "RECIPIENT"; Months = 24; ShapePrefix = "dichiarazione" },
-    @{ Name = "Archivio CC";                     Description = "Documenti ricevuti per conoscenza.";                 TenantRole = "CC";        Months = 36 },
-    @{ Name = "Inviati - ultimi 90 giorni";      Description = "Traffico in uscita recente.";                        TenantRole = "SENDER";    Months = 3 },
-    @{ Name = "Inviati - ordini";                Description = "Ordini di acquisto emessi.";                         TenantRole = "SENDER";    Months = 24; ShapePrefix = "ordine" },
-    @{ Name = "Trasporti e DDT";                 Description = "Documenti di trasporto ricevuti.";                   TenantRole = "RECIPIENT"; Months = 18; ShapePrefix = "documento di trasporto" },
-    @{ Name = "Con oggetto valorizzato";         Description = "Solo documenti che riportano un oggetto.";           TenantRole = "RECIPIENT"; Months = 36; SubjectPresent = $true },
-    @{ Name = "Storico completo";                Description = "Finestra aperta su tutto lo storico.";               TenantRole = "RECIPIENT"; Months = 120 },
-    @{ Name = "Rilasci lotto";                   Description = "Rilasci di lotto farmaceutico ricevuti.";            TenantRole = "RECIPIENT"; Months = 24; ShapePrefix = "rilascio" }
+    @{ Name = "Inbox - tutti";                   Description = "Documenti ricevuti con lo scopo risolto.";            TenantRole = "RECIPIENT"; Months = 36; AttributeKey = "purpose"; AttributeOp = "exists" },
+    @{ Name = "Inbox - standard";                Description = "Documenti ricevuti con scopo standard.";              TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "purpose"; AttributeOp = "eq"; AttributeValue = "STANDARD" },
+    @{ Name = "Inbox - standard o express";      Description = "Documenti ricevuti standard o express.";             TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "purpose"; AttributeOp = "in"; AttributeValue = @("STANDARD", "EXPRESS") },
+    @{ Name = "Archivio CC con commento";        Description = "Copie con commento presente, anche nullo.";           TenantRole = "CC";        Months = 36; AttributeKey = "comment"; AttributeOp = "exists" },
+    @{ Name = "Inviati senza commento";          Description = "Traffico in uscita con commento omesso.";             TenantRole = "SENDER";    Months = 3;  UseExactShape = $true; AttributeKey = "comment"; AttributeOp = "is_missing" },
+    @{ Name = "Inviati con commento nullo";      Description = "Traffico in uscita con commento esplicitamente nullo."; TenantRole = "SENDER"; Months = 24; UseExactShape = $true; AttributeKey = "comment"; AttributeOp = "is_null" },
+    @{ Name = "Trasporti express";               Description = "Documenti ricevuti con scopo express.";               TenantRole = "RECIPIENT"; Months = 18; AttributeKey = "purpose"; AttributeOp = "eq"; AttributeValue = "EXPRESS" },
+    @{ Name = "Con commento presente";           Description = "Documenti con commento presente, nullo o valorizzato."; TenantRole = "RECIPIENT"; Months = 36; AttributeKey = "comment"; AttributeOp = "exists" },
+    @{ Name = "Storico senza commento";          Description = "Finestra storica sui documenti senza commento.";     TenantRole = "RECIPIENT"; Months = 120; AttributeKey = "comment"; AttributeOp = "is_missing" },
+    @{ Name = "Audit con commento nullo";        Description = "Documenti di audit con commento nullo.";             TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "comment"; AttributeOp = "is_null" }
+)
+
+# Current tenant configuration used only while creating future Shape versions. Each tenant uses
+# zero, one, or both definitions; Shape create/revise binds the complete selected catalog and
+# snapshots it, so later catalog changes cannot alter an existing exact version.
+$script:SeedTenantAttributeDefinitionCatalog = @(
+    [ordered]@{
+        Key = "region"; Kind = "ENUM"; EnumValues = @("EU", "NON_EU")
+        Required = $false; Nullable = $false
+    },
+    [ordered]@{
+        Key = "channel"; Kind = "STRING"; EnumValues = $null
+        Required = $false; Nullable = $true
+    }
 )
 
 # Real JSON Schema (Draft 2020-12 — ShapeSchemaCodec's default dialect). The send payloads in
@@ -83,6 +97,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Fattura Elettronica PA"
         Description = "Fattura elettronica verso la pubblica amministrazione."
+        AttributePointer = "/numero"
         Schema = @{
             type = "object"
             required = @("numero", "data", "imponibile", "iva", "totale")
@@ -100,6 +115,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Ordine di Acquisto"
         Description = "Ordine di acquisto verso un fornitore."
+        AttributePointer = "/numero_ordine"
         Schema = @{
             type = "object"
             required = @("numero_ordine", "data", "righe")
@@ -126,6 +142,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Documento di Trasporto"
         Description = "DDT per spedizioni merce."
+        AttributePointer = "/numero_ddt"
         Schema = @{
             type = "object"
             required = @("numero_ddt", "data", "vettore", "colli")
@@ -142,6 +159,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Lettera di Vettura CMR"
         Description = "CMR per trasporto internazionale su strada."
+        AttributePointer = "/cmr"
         Schema = @{
             type = "object"
             required = @("cmr", "mittente", "destinatario", "luogo_carico")
@@ -158,6 +176,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Dichiarazione Doganale Export"
         Description = "Dichiarazione di esportazione."
+        AttributePointer = "/mrn"
         Schema = @{
             type = "object"
             required = @("mrn", "regime", "valore_statistico", "paese_destinazione")
@@ -173,6 +192,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Rilascio Lotto Farmaceutico"
         Description = "Certificato di rilascio lotto (GMP)."
+        AttributePointer = "/lotto"
         Schema = @{
             type = "object"
             required = @("lotto", "aic", "data_rilascio", "esito")
@@ -188,6 +208,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Notifica Legale"
         Description = "Comunicazione legale con valore di notifica."
+        AttributePointer = "/protocollo"
         Schema = @{
             type = "object"
             required = @("protocollo", "oggetto", "corpo")
@@ -202,6 +223,7 @@ $script:SeedShapeCatalog = @(
     @{
         Name = "Conferma Ordine"
         Description = "Conferma d'ordine dal fornitore."
+        AttributePointer = "/ordine_riferimento"
         Schema = @{
             type = "object"
             required = @("ordine_riferimento", "stato")
@@ -248,6 +270,16 @@ function Get-SeedDataset
     )
 
     $caps = $script:SeedCaps
+    $credentialLifetimes = [ordered]@{
+        API_KEY = [ordered]@{
+            CreateSeconds = 7776000 # 90 days
+            RotateSeconds = 2592000 # 30 days
+        }
+        OAUTH2 = [ordered]@{
+            CreateSeconds = 5184000 # 60 days
+            RotateSeconds = 3600    # exact configured/absolute minimum: 1 hour
+        }
+    }
 
     # Volumes are TOTALS including what fn_tenant_bootstrap already created (1 identity,
     # 2 roles, 1 POV, 1 canonical alias per tenant).
@@ -256,7 +288,8 @@ function Get-SeedDataset
             Key = "aurora"; DisplayName = "Aurora Logistics S.r.l."; Type = "COMPANY"
             Email = "postman_tenant_1@$EmailDomain"; Domain = "auroralogistics.it"
             Note = "Flagship: near every cap, multi-page everything."
-            Identities = 92; Roles = 40; Povs = 24; Shapes = 18; Aliases = 22; Groups = 55; Sends = 260
+            Identities = 92; Roles = 40; Povs = 24; Shapes = 18; TenantAttributeDefinitions = 2
+            Aliases = 22; Groups = 55; Sends = 260
             EmailAliases = @("fatture@auroralogistics.it", "ordini@auroralogistics.it", "ddt@auroralogistics.it")
             VatId = "IT02458760231"
             Credentialed = 3
@@ -265,7 +298,8 @@ function Get-SeedDataset
             Key = "lumen"; DisplayName = "Lumen Consulting S.r.l."; Type = "COMPANY"
             Email = "postman_tenant_2@$EmailDomain"; Domain = "lumenconsulting.it"
             Note = "Peer: the cross-tenant partner."
-            Identities = 24; Roles = 12; Povs = 8; Shapes = 6; Aliases = 9; Groups = 14; Sends = 120
+            Identities = 24; Roles = 12; Povs = 8; Shapes = 6; TenantAttributeDefinitions = 1
+            Aliases = 9; Groups = 14; Sends = 120
             EmailAliases = @("amministrazione@lumenconsulting.it")
             VatId = "IT01923470287"
             Credentialed = 3
@@ -274,7 +308,8 @@ function Get-SeedDataset
             Key = "bellini"; DisplayName = "Bellini Farmaceutici S.p.A."; Type = "COMPANY"
             Email = "seed_bellini@$EmailDomain"; Domain = "bellinifarma.it"
             Note = "Heavy sender on regulated shapes."
-            Identities = 24; Roles = 12; Povs = 8; Shapes = 6; Aliases = 9; Groups = 14; Sends = 180
+            Identities = 24; Roles = 12; Povs = 8; Shapes = 6; TenantAttributeDefinitions = 2
+            Aliases = 9; Groups = 14; Sends = 180
             EmailAliases = @("pec@bellinifarma.it", "qualita@bellinifarma.it")
             VatId = "IT00778890152"
             Credentialed = 3
@@ -283,7 +318,8 @@ function Get-SeedDataset
             Key = "verona"; DisplayName = "Comune di Verona"; Type = "GOVERNMENT"
             Email = "seed_verona@$EmailDomain"; Domain = "comune.verona.it"
             Note = "Public body: receive-heavy."
-            Identities = 12; Roles = 6; Povs = 5; Shapes = 3; Aliases = 6; Groups = 6; Sends = 20
+            Identities = 12; Roles = 6; Povs = 5; Shapes = 3; TenantAttributeDefinitions = 1
+            Aliases = 6; Groups = 6; Sends = 20
             EmailAliases = @("protocollo@comune.verona.it")
             VatId = "IT00215560232"
             Credentialed = 1
@@ -292,7 +328,8 @@ function Get-SeedDataset
             Key = "dogane"; DisplayName = "Agenzia Dogane - Ufficio di Trieste"; Type = "GOVERNMENT"
             Email = "seed_dogane@$EmailDomain"; Domain = "adm.gov.it"
             Note = "Customs: the second GOVERNMENT tenant."
-            Identities = 12; Roles = 6; Povs = 5; Shapes = 3; Aliases = 6; Groups = 6; Sends = 40
+            Identities = 12; Roles = 6; Povs = 5; Shapes = 3; TenantAttributeDefinitions = 2
+            Aliases = 6; Groups = 6; Sends = 40
             EmailAliases = @("dogane.trieste@adm.gov.it")
             VatId = "IT06373941006"
             Credentialed = 1
@@ -301,7 +338,8 @@ function Get-SeedDataset
             Key = "ferrari"; DisplayName = "Studio Legale Ferrari & Associati"; Type = "COMPANY"
             Email = "seed_ferrari@$EmailDomain"; Domain = "studioferrari.it"
             Note = "Small firm: sparse lists."
-            Identities = 3; Roles = 2; Povs = 2; Shapes = 1; Aliases = 3; Groups = 1; Sends = 8
+            Identities = 3; Roles = 2; Povs = 2; Shapes = 1; TenantAttributeDefinitions = 0
+            Aliases = 3; Groups = 1; Sends = 8
             EmailAliases = @("segreteria@studioferrari.it")
             VatId = "IT03310980284"
             Credentialed = 1
@@ -310,7 +348,8 @@ function Get-SeedDataset
             Key = "ricci"; DisplayName = "Marta Ricci"; Type = "USER"
             Email = "seed_ricci@$EmailDomain"; Domain = "martaricci.it"
             Note = "The USER tenant type: one person, no staff."
-            Identities = 1; Roles = 2; Povs = 1; Shapes = 0; Aliases = 2; Groups = 0; Sends = 3
+            Identities = 1; Roles = 2; Povs = 1; Shapes = 1; TenantAttributeDefinitions = 0
+            Aliases = 2; Groups = 0; Sends = 3
             EmailAliases = @("marta@martaricci.it")
             VatId = "IT04412330273"
             Credentialed = 0
@@ -319,7 +358,8 @@ function Get-SeedDataset
             Key = "nordwind"; DisplayName = "Nordwind Spedition GmbH"; Type = "COMPANY"
             Email = "seed_nordwind@$EmailDomain"; Domain = "nordwind-spedition.de"
             Note = "Foreign counterparty: non-Italian VAT format."
-            Identities = 8; Roles = 4; Povs = 3; Shapes = 2; Aliases = 4; Groups = 3; Sends = 45
+            Identities = 8; Roles = 4; Povs = 3; Shapes = 2; TenantAttributeDefinitions = 2
+            Aliases = 4; Groups = 3; Sends = 45
             EmailAliases = @("dispo@nordwind-spedition.de")
             VatId = "DE811907980"
             Credentialed = 1
@@ -329,7 +369,8 @@ function Get-SeedDataset
             Email = "seed_cormorano@$EmailDomain"; Domain = "cormoranotrasporti.it"
             Note = "Deliberately AT every hard cap so the UI's limit errors are reachable."
             Identities = $caps.Identities; Roles = $caps.Roles; Povs = $caps.Povs
-            Shapes = $caps.Shapes; Aliases = $caps.Aliases; Groups = $caps.Groups; Sends = 15
+            Shapes = $caps.Shapes; TenantAttributeDefinitions = 2
+            Aliases = $caps.Aliases; Groups = $caps.Groups; Sends = 15
             EmailAliases = @("info@cormoranotrasporti.it")
             VatId = "IT02998760962"
             Credentialed = 1
@@ -339,7 +380,8 @@ function Get-SeedDataset
             Key = "murano"; DisplayName = "Vetreria Murano S.r.l."; Type = "COMPANY"
             Email = "seed_murano@$EmailDomain"; Domain = "vetreriamurano.it"
             Note = "Bootstrap only: every list empty, for the empty-state screens."
-            Identities = 1; Roles = 2; Povs = 1; Shapes = 0; Aliases = 1; Groups = 0; Sends = 0
+            Identities = 1; Roles = 2; Povs = 1; Shapes = 0; TenantAttributeDefinitions = 0
+            Aliases = 1; Groups = 0; Sends = 0
             EmailAliases = @()
             VatId = $null
             Credentialed = 0
@@ -377,6 +419,17 @@ function Get-SeedDataset
         @{ Owner = "verona";   Grantee = "ferrari"; Subject = "admin";   Grant = $false; OwnerStatus = "DISABLED"; GranteeStatus = "ENABLED" }
     )
 
+    # Exact Shape-version relationships. Ordinal -1 selects the owner's newest retained version;
+    # all other ordinals address the deterministic creation/revision order directly.
+    $shapeShares = @(
+        @{ Owner = "aurora";    Grantee = "lumen";   VersionOrdinal = 0;  Status = "ENABLED" },
+        @{ Owner = "aurora";    Grantee = "bellini"; VersionOrdinal = -1; Status = "DISABLED" },
+        @{ Owner = "bellini";   Grantee = "aurora";  VersionOrdinal = 0;  Status = "ENABLED" },
+        @{ Owner = "nordwind";  Grantee = "dogane";  VersionOrdinal = 0;  Status = "DISABLED" },
+        @{ Owner = "cormorano"; Grantee = "aurora";  VersionOrdinal = 50; Status = "ENABLED" },
+        @{ Owner = "aurora";    Grantee = "aurora";  VersionOrdinal = 0;  ExpectedConflict = $true }
+    )
+
     # Who sends to whom, and roughly how the inbox depth ends up distributed.
     $trafficWeights = @{
         aurora    = @{ lumen = 3; bellini = 2; verona = 4; dogane = 2; nordwind = 2; ferrari = 1; ricci = 1; cormorano = 1 }
@@ -394,8 +447,10 @@ function Get-SeedDataset
     return [ordered]@{
         Scale             = $Scale
         Caps              = $caps
+        CredentialLifetimes = $credentialLifetimes
         Tenants           = $tenants
         Shares            = $shares
+        ShapeShares       = $shapeShares
         TrafficWeights    = $trafficWeights
         GivenNames        = $script:SeedGivenNames
         FamilyNames       = $script:SeedFamilyNames
@@ -403,6 +458,7 @@ function Get-SeedDataset
         ServiceNames      = $script:SeedServiceIdentityNames
         RoleCatalog       = $script:SeedRoleCatalog
         PovCatalog        = $script:SeedPovCatalog
+        TenantAttributeDefinitionCatalog = $script:SeedTenantAttributeDefinitionCatalog
         ShapeCatalog      = $script:SeedShapeCatalog
         GroupCatalog      = $script:SeedGroupCatalog
         PartyGroupCatalog = $script:SeedPartyGroupCatalog
