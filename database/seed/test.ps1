@@ -24,9 +24,123 @@ foreach ($file in $files)
 
 . (Join-Path $seedRoot "Seed-Phases.ps1")
 
+Initialize-SeedHttp -BaseUrl "http://localhost:8080/api" -BrowserOrigin "http://localhost:4200"
+$documentUriFixtureTenant = [ordered]@{ CanonicalAlias = "fixture:canonical" }
+$documentUriFixture = Get-SeedDocumentUri -Tenant $documentUriFixtureTenant
+if (([Uri] $script:SeedBaseUrl).Host -ne "127.0.0.1" -or
+    ([Uri] $documentUriFixture).Host -ne "127.0.0.1")
+{
+    throw "Seed HTTP did not pin a localhost-only QA listener to IPv4 loopback."
+}
+Remove-Variable SeedBaseUrl -Scope Script
+Remove-Variable SeedBrowserOrigin -Scope Script
+
+$headerFixture = @{ ETag = @('"identity-version"'); Location = @("/v1/example") }
+if ((Get-SeedHeaderValue -Headers $headerFixture -Name "ETag") -ne '"identity-version"' -or
+    (Get-SeedHeaderValue -Headers $headerFixture -Name "Location") -ne "/v1/example" -or
+    $null -ne (Get-SeedHeaderValue -Headers $headerFixture -Name "Missing"))
+{
+    throw "PowerShell 7 response-header arrays are not normalized to one wire value."
+}
+
+$errorRecordFixture = New-Object System.Management.Automation.ErrorRecord(
+    (New-Object System.Exception("HTTP failure")), "seed-http-fixture",
+    [System.Management.Automation.ErrorCategory]::InvalidResult, $null)
+$errorRecordFixture.ErrorDetails = New-Object System.Management.Automation.ErrorDetails(
+    '{"error":"invalid_client"}')
+if ((Read-SeedErrorBody $errorRecordFixture) -ne '{"error":"invalid_client"}')
+{
+    throw "PowerShell 7 ErrorDetails problem bodies are not preserved for contract assertions."
+}
+
+$savedInvokeSeedApi = (Get-Item Function:Invoke-SeedApi).ScriptBlock
+$savedGetSeedAccessToken = (Get-Item Function:Get-SeedAccessToken).ScriptBlock
+$script:authReplayCalls = 0
+function Invoke-SeedApi
+{
+    param($Context, $Method, $Path, $Body, $Token, $BasicCredential, $Header,
+        [int[]] $AllowStatus, [int] $MaxAttempts = 4, [int] $TimeoutSec = 60)
+    $script:authReplayCalls++
+    if ($script:authReplayCalls -eq 1)
+    {
+        if ($AllowStatus -notcontains 401 -or $Token -ne "expired-token")
+        {
+            throw "Tenant API expiry probe did not use the current token and a captured 401."
+        }
+        return [pscustomobject]@{
+            Status = 401; Ok = $false
+            Json = [pscustomobject]@{
+                properties = [pscustomobject]@{ code = "AUTH_TOKEN_EXPIRED" }
+            }
+        }
+    }
+    if ($Token -ne "refreshed-token" -or $AllowStatus -contains 401)
+    {
+        throw "Tenant API replay did not use the refreshed token and original status policy."
+    }
+    return [pscustomobject]@{ Status = 200; Ok = $true; Json = [pscustomobject]@{ id = "ok" } }
+}
+function Get-SeedAccessToken
+{
+    param([string] $Email, [string] $Password)
+    if ($Email -ne "fixture@example.test" -or $Password -ne "local-test-password")
+    {
+        throw "Tenant API replay used the wrong in-memory login."
+    }
+    return "refreshed-token"
+}
+$script:SeedTenantLoginPasswords = @{ fixture = "local-test-password" }
+$authReplayTenant = [ordered]@{
+    Key = "fixture"; Email = "fixture@example.test"; CanonicalAlias = "fixture"
+    AccessToken = "expired-token"
+}
+$authReplayResult = Invoke-SeedTenantApi -Tenant $authReplayTenant -Context "auth replay" `
+    -Method GET -Route "/probe"
+if (-not $authReplayResult.Ok -or $script:authReplayCalls -ne 2 -or
+    $authReplayTenant.AccessToken -ne "refreshed-token")
+{
+    throw "Tenant API did not reauthenticate and replay exactly once on AUTH_TOKEN_EXPIRED."
+}
+Set-Item Function:Invoke-SeedApi -Value $savedInvokeSeedApi
+Set-Item Function:Get-SeedAccessToken -Value $savedGetSeedAccessToken
+$script:SeedTenantLoginPasswords = @{}
+
 foreach ($scale in @("Fast", "Full"))
 {
     $dataset = Get-SeedDataset -Scale $scale
+    if ($dataset.Caps.Shapes -ne 100)
+    {
+        throw "Unexpected $scale persisted Shape-version cap."
+    }
+    $definitionCounts = @($dataset.Tenants | ForEach-Object { $_.TenantAttributeDefinitions } |
+        Sort-Object -Unique)
+    if (($definitionCounts -join ",") -ne "0,1,2")
+    {
+        throw "$scale dataset does not cover zero, one, and two tenant attribute definitions."
+    }
+    if (@($dataset.ShapeCatalog | Where-Object { [string]::IsNullOrWhiteSpace($_.AttributePointer) }).Count -ne 0)
+    {
+        throw "$scale Shape catalog has a missing inferred-attribute pointer."
+    }
+    if (@($dataset.ShapeShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "ENABLED" }).Count -eq 0 -or
+        @($dataset.ShapeShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "DISABLED" }).Count -eq 0 -or
+        @($dataset.ShapeShares | Where-Object { $_.Contains("ExpectedConflict") -and $_.ExpectedConflict }).Count -ne 1)
+    {
+        throw "$scale dataset does not cover enabled, disabled, and rejected self Shape shares."
+    }
+    if (@($dataset.Tenants | Where-Object { $_.Sends -gt 0 -and $_.Shapes -eq 0 }).Count -ne 0)
+    {
+        throw "$scale dataset has a positive sender without an owned exact Shape version."
+    }
+    $attributeOps = @($dataset.PovCatalog | ForEach-Object { $_.AttributeOp } |
+        Sort-Object -Unique)
+    if (($attributeOps -join ",") -ne "eq,exists,in,is_missing,is_null" -or
+        @($dataset.PovCatalog | Where-Object {
+            $_.Contains("ShapePrefix") -or $_.Contains("SubjectPresent")
+        }).Count -ne 0)
+    {
+        throw "$scale POV catalog does not freeze all five V2 attribute operators without legacy fields."
+    }
     if ($dataset.CredentialLifetimes.API_KEY.CreateSeconds -ne 7776000 -or
         $dataset.CredentialLifetimes.API_KEY.RotateSeconds -ne 2592000 -or
         $dataset.CredentialLifetimes.OAUTH2.CreateSeconds -ne 5184000 -or
@@ -51,14 +165,33 @@ foreach ($scale in @("Fast", "Full"))
     {
         throw "$scale dataset does not produce both service credential methods."
     }
+
+    $domainFixtures = @($dataset.Tenants | ForEach-Object {
+        if ($_.Contains("DomainAliases")) { $_.DomainAliases }
+    })
+    $domainStates = @($domainFixtures | ForEach-Object { $_.State } | Sort-Object)
+    if ($domainFixtures.Count -ne 3 -or
+        ($domainStates -join '|') -ne "EXPIRED|PUBLISHED|REQUESTED")
+    {
+        throw "$scale dataset does not preserve the exact published/requested/expired DOMAIN fixtures."
+    }
 }
 
 $entryPointText = Get-Content -LiteralPath $entryPoint -Raw -Encoding UTF8
 foreach ($required in @(
-    "ARRAY(SELECT generate_series(1, 53))",
+    "ARRAY(SELECT generate_series(1, 71))",
     "credential_expires_at",
     "ck__identity__credential_expiry_shape",
-    "timestamp with time zone"
+    "timestamp with time zone",
+    "tenant_attribute_definition",
+    "shape_version_id",
+    "shape_share",
+    "alias_domain_challenge",
+    "fn_alias_domain_challenge_create",
+    "fn_alias_domain_verify_publish",
+    "outbox_document",
+    "route_turn",
+    "Wait-SeedRouting"
 ))
 {
     if (-not $entryPointText.Contains($required))
@@ -70,6 +203,18 @@ foreach ($required in @(
 $script:apiKeyProofs = 0
 $script:oauth2Proofs = 0
 $script:oauth2Rejections = 0
+$script:attributeDefinitionSequence = 0
+$script:attributeDefinitionRequests = New-Object System.Collections.ArrayList
+$script:shapeLineageSequence = 0
+$script:shapeVersionSequence = 0
+$script:shapeRoutes = @{}
+$script:shapeRequests = New-Object System.Collections.ArrayList
+$script:shapeShareSequence = 0
+$script:shapeShareStates = @{}
+$script:shapeShareRequests = New-Object System.Collections.ArrayList
+$script:povSequence = 0
+$script:povRequests = New-Object System.Collections.ArrayList
+$script:queueReadRequests = New-Object System.Collections.ArrayList
 function Assert-SeedApiKeyCredential
 {
     param($Tenant, [string] $ApiKey, [string] $Context)
@@ -96,10 +241,197 @@ function Assert-SeedOauth2ClientCredentialRejected
     }
     $script:oauth2Rejections++
 }
+function Get-MockedShapeSnapshot
+{
+    param($Tenant, $Body)
+    $snapshot = New-Object System.Collections.ArrayList
+    foreach ($binding in @($Body.tenant_attribute_bindings))
+    {
+        $definition = @($Tenant.AttributeDefinitions | Where-Object { $_.Key -eq $binding.key })[0]
+        [void] $snapshot.Add([pscustomobject][ordered]@{
+            scope = "TENANT"; key = $definition.Key; description = $definition.Description
+            kind = $definition.Kind; enum_values = $definition.EnumValues
+            required = $definition.Required; nullable = $definition.Nullable
+            source = $binding.source; pointer = $null
+        })
+    }
+    foreach ($attribute in @($Body.attributes))
+    {
+        $pointer = $null
+        if ($attribute.PSObject.Properties.Name -contains "pointer")
+        {
+            $pointer = $attribute.pointer
+        }
+        [void] $snapshot.Add([pscustomobject][ordered]@{
+            scope = "SHAPE"; key = $attribute.key; description = $attribute.description
+            kind = $attribute.kind; enum_values = $attribute.enum_values
+            required = $attribute.required; nullable = $attribute.nullable
+            source = $attribute.source; pointer = $pointer
+        })
+    }
+    return $snapshot.ToArray()
+}
 function Invoke-SeedTenantApi
 {
     param($Tenant, [string] $Context, [string] $Method, [string] $Route, $Body,
         [hashtable] $Header, [int[]] $AllowStatus, [int] $MaxAttempts = 4, [int] $TimeoutSec = 60)
+    if ($Method -eq "POST" -and $Route -eq "/aliases/" -and $Body.type -eq "DOMAIN")
+    {
+        if ($Context -eq "claimed DOMAIN proof")
+        {
+            return [pscustomobject]@{ Ok = $false; Status = 409; Json = [pscustomobject]@{
+                properties = [pscustomobject]@{ code = "ALIAS_ALREADY_CLAIMED" }
+                detail = "This alias is already verified for a tenant. If you believe it was verified incorrectly, contact support."
+            } }
+        }
+        return [pscustomobject]@{ Ok = $true; Status = 201; Json = [pscustomobject]@{
+            id = "domain-id"; type = "DOMAIN"; value = $Body.value; status = "REQUESTED"
+            verification = [pscustomobject]@{
+                record_type = "TXT"
+                record_name = "_schemalane-challenge.$($Body.value)"
+                record_value = "schemalane-domain-verification=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+                expires_at = "2027-05-01T00:00:00Z"
+            }
+        } }
+    }
+    if ($Method -eq "POST" -and $Route -eq "/attribute-definitions/")
+    {
+        $script:attributeDefinitionSequence++
+        [void] $script:attributeDefinitionRequests.Add($Body)
+        return [pscustomobject]@{
+            Ok = $true; Status = 201; ETag = ('"attribute-version-{0}"' -f $script:attributeDefinitionSequence)
+            Json = [pscustomobject]@{
+                stable_id = "attribute-stable-$($script:attributeDefinitionSequence)"
+                version_id = "attribute-version-$($script:attributeDefinitionSequence)"
+                key = $Body.key; description = $Body.description
+                kind = $Body.kind; enum_values = $Body.enum_values
+                required = $Body.required; nullable = $Body.nullable
+            }
+        }
+    }
+    if ($Route -eq "/shapes/" -and $Method -eq "POST")
+    {
+        $script:shapeLineageSequence++
+        $script:shapeVersionSequence++
+        $stableId = "shape-stable-$($script:shapeLineageSequence)"
+        $versionId = "shape-version-$($script:shapeVersionSequence)"
+        $script:shapeRoutes[$versionId] = [pscustomobject]@{ StableId = $stableId; Version = 1 }
+        [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
+        return [pscustomobject]@{
+            Ok = $true; Status = 201; ETag = ('"{0}"' -f $versionId)
+            Json = [pscustomobject]@{
+                id = $stableId; version_id = $versionId; version = 1
+                normalized_name = $Body.name.ToLowerInvariant()
+                attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
+            }
+        }
+    }
+    if ($Method -eq "PUT" -and $Route -match '^/shapes/[^/]+$')
+    {
+        $priorVersionId = $Route.Substring("/shapes/".Length)
+        if (-not $script:shapeRoutes.ContainsKey($priorVersionId))
+        {
+            throw "Unexpected mocked Shape revision base '$priorVersionId'."
+        }
+        $prior = $script:shapeRoutes[$priorVersionId]
+        $script:shapeVersionSequence++
+        $versionId = "shape-version-$($script:shapeVersionSequence)"
+        $version = [int] $prior.Version + 1
+        $script:shapeRoutes[$versionId] = [pscustomobject]@{ StableId = $prior.StableId; Version = $version }
+        [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
+        return [pscustomobject]@{
+            Ok = $true; Status = 200; ETag = ('"{0}"' -f $versionId)
+            Json = [pscustomobject]@{
+                id = $prior.StableId; version_id = $versionId; version = $version
+                normalized_name = $Body.name.ToLowerInvariant()
+                attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
+            }
+        }
+    }
+    if ($Method -eq "PUT" -and $Route -match '^/shapes/([^/]+)/shares/([^/]+)$')
+    {
+        $shapeVersionId = $Matches[1]
+        $granteeTenantId = $Matches[2]
+        [void] $script:shapeShareRequests.Add([pscustomobject]@{
+            Method = $Method; Route = $Route; Header = $Header; Body = $Body
+        })
+        if ($granteeTenantId -eq [string] $Tenant.TenantId)
+        {
+            return [pscustomobject]@{ Ok = $false; Status = 409; ETag = $null; Json = $null }
+        }
+        if ($null -eq $Header -or $Header["If-None-Match"] -ne "*")
+        {
+            throw "Shape-share create omitted literal If-None-Match *."
+        }
+        $script:shapeShareSequence++
+        $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
+        $state = [pscustomobject]@{
+            ShapeVersionId = $shapeVersionId; GranteeTenantId = $granteeTenantId
+            Status = "ENABLED"; ETag = $etag
+        }
+        $script:shapeShareStates[$Route] = $state
+        return [pscustomobject]@{ Ok = $true; Status = 200; ETag = $etag; Json = $state }
+    }
+    if ($Method -eq "PATCH" -and $Route -match '^(/shapes/[^/]+/shares/[^/]+)/status$')
+    {
+        $resourceRoute = $Matches[1]
+        [void] $script:shapeShareRequests.Add([pscustomobject]@{
+            Method = $Method; Route = $Route; Header = $Header; Body = $Body
+        })
+        if (-not $script:shapeShareStates.ContainsKey($resourceRoute))
+        {
+            throw "Shape-share status patch has no created resource."
+        }
+        $prior = $script:shapeShareStates[$resourceRoute]
+        if ($null -eq $Header -or $Header["If-Match"] -ne $prior.ETag)
+        {
+            throw "Shape-share status patch did not use the exact create ETag."
+        }
+        $script:shapeShareSequence++
+        $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
+        $state = [pscustomobject]@{
+            ShapeVersionId = $prior.ShapeVersionId; GranteeTenantId = $prior.GranteeTenantId
+            Status = $Body.status; ETag = $etag
+        }
+        $script:shapeShareStates[$resourceRoute] = $state
+        return [pscustomobject]@{ Ok = $true; Status = 200; ETag = $etag; Json = $state }
+    }
+    if ($Method -eq "GET" -and $Route -eq "/queue-partitions/") {
+        return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{
+            items = @("default", "system/errors", "sent", "received", "cc") | ForEach-Object { [pscustomobject]@{ path = $_; id = "partition-$_" } }
+        } }
+    }
+    if ($Method -eq "POST" -and $Route -eq "/povs/")
+    {
+        if (-not $Body.partition_id -or $Body.ContainsKey("tenant_role")) { throw "POV seed must subscribe to its resolved partition" }
+        $script:povSequence++
+        [void] $script:povRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
+        return [pscustomobject]@{
+            Ok = $true; Status = 201
+            Json = [pscustomobject]@{ id = "pov-$($script:povSequence)" }
+        }
+    }
+    if ($Method -eq "PUT" -and $Route -match '^/identities/[^/]+/povs/[^/]+$')
+    {
+        return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{} }
+    }
+    if ($Method -eq "GET" -and $Route -match '^/documents/\?pov=([^&]+)&advance_cursor=false&direction=FORWARD$')
+    {
+        $povId = [Uri]::UnescapeDataString($Matches[1])
+        [void] $script:queueReadRequests.Add($Route)
+        return [pscustomobject]@{
+            Ok = $true; Status = 200
+            Json = [pscustomobject]@{ pov_id = $povId; has_more = $false }
+        }
+    }
+    if ($Method -eq "GET" -and $Route -match '^/documents/\?advance_cursor=(true|false)&direction=FORWARD$')
+    {
+        [void] $script:queueReadRequests.Add($Route)
+        return [pscustomobject]@{
+            Ok = $true; Status = 200
+            Json = [pscustomobject]@{ pov_id = $Tenant.DefaultPovId; has_more = $false }
+        }
+    }
     if ($Route -like "*:setCredentials")
     {
         return [pscustomobject]@{ Ok = $true; Json = [pscustomobject]@{} }
@@ -153,6 +485,366 @@ function Invoke-SeedTenantApi
     throw "Unexpected mocked seed request: $Method $Route ($Context)."
 }
 
+$script:documentBodies = New-Object System.Collections.ArrayList
+$script:documentExpiryFixture = $false
+$script:documentExpiryCalls = 0
+$script:documentExpiryKeys = New-Object System.Collections.ArrayList
+$script:documentRejectFixture = $false
+function Invoke-SeedDocumentHttp
+{
+    param($Client, $Tenant, $Body, [string] $IdempotencyKey)
+    if ([string]::IsNullOrWhiteSpace($IdempotencyKey)) { throw "Document mock received no idempotency key." }
+    if ($script:documentRejectFixture)
+    {
+        return [pscustomobject]@{
+            Ok = $false; Status = 422; ErrorCode = "DOCUMENT_FIXTURE_REJECTED"
+            ErrorBody = '{"properties":{"code":"DOCUMENT_FIXTURE_REJECTED"}}'
+        }
+    }
+    if ($script:documentExpiryFixture)
+    {
+        $script:documentExpiryCalls++
+        [void] $script:documentExpiryKeys.Add($IdempotencyKey)
+        if ($script:documentExpiryCalls -eq 1)
+        {
+            if ($Tenant.AccessToken -ne "expired-document-token")
+            {
+                throw "Document expiry fixture did not use the current token."
+            }
+            return [pscustomobject]@{
+                Ok = $false; Status = 401; ErrorCode = "AUTH_TOKEN_EXPIRED"
+            }
+        }
+        if ($Tenant.AccessToken -ne "offline-access-token")
+        {
+            throw "Document expiry replay did not use the refreshed token."
+        }
+    }
+    [void] $script:documentBodies.Add($Body)
+    return [pscustomobject]@{ Ok = $true; Status = 201; Json = [pscustomobject]@{} }
+}
+function Get-SeedAccessToken
+{
+    param([string] $Email, [string] $Password)
+    if ([string]::IsNullOrWhiteSpace($Email) -or [string]::IsNullOrWhiteSpace($Password))
+    {
+        throw "Offline login mock received an empty credential."
+    }
+    return "offline-access-token"
+}
+
+function New-FeatureSeedTenant
+{
+    param(
+        [string] $Key,
+        [int] $DefinitionCount,
+        [int] $ShapeVersionCount,
+        [string] $TenantId = "$Key-tenant"
+    )
+    return [ordered]@{
+        Key = $Key
+        DisplayName = "$Key tenant"
+        TenantId = $TenantId
+        Email = "$Key@example.test"
+        AdminIdentityId = "$Key-admin"
+        DocsRoleId = "$Key-docs-role"
+        DefaultPovId = "$Key-default-pov"
+        Definition = [ordered]@{
+            TenantAttributeDefinitions = $DefinitionCount
+            Shapes = $ShapeVersionCount
+            Povs = 1
+        }
+        AttributeDefinitions = New-Object System.Collections.ArrayList
+        Povs = New-Object System.Collections.ArrayList
+        Roles = New-Object System.Collections.ArrayList
+        Identities = New-Object System.Collections.ArrayList
+        Shapes = New-Object System.Collections.ArrayList
+        ShapeVersions = New-Object System.Collections.ArrayList
+        ShapeShares = New-Object System.Collections.ArrayList
+        CapHits = New-Object System.Collections.ArrayList
+    }
+}
+
+$featureTenant = New-FeatureSeedTenant -Key "feature" -DefinitionCount 2 -ShapeVersionCount 6
+Add-SeedTenantAttributeDefinitions -Tenant $featureTenant
+Add-SeedShapes -Tenant $featureTenant -Random (New-SeedRandom 101)
+foreach ($request in @($script:attributeDefinitionRequests))
+{
+    if (($request.Keys -join ",") -ne "key,description,kind,enum_values,required,nullable" -or
+        [string]::IsNullOrWhiteSpace([string] $request.description))
+    {
+        throw "Tenant attribute definition request does not contain the exact described contract."
+    }
+}
+if ($featureTenant.AttributeDefinitions.Count -ne 2 -or
+    $featureTenant.Shapes.Count -ne 2 -or
+    $featureTenant.ShapeVersions.Count -ne 6 -or
+    @($featureTenant.Shapes | Where-Object { $_.Versions.Count -ne 3 }).Count -ne 0)
+{
+    throw "Tenant definitions or persisted Shape-version accounting is not exact."
+}
+
+$featureShapeRequests = @($script:shapeRequests)
+if ($featureShapeRequests.Count -ne 6 -or
+    @($featureShapeRequests | Where-Object { $_.Method -eq "POST" }).Count -ne 2 -or
+    @($featureShapeRequests | Where-Object { $_.Method -eq "PUT" }).Count -ne 4)
+{
+    throw "Expected two Shape creates plus four immutable revisions."
+}
+foreach ($request in $featureShapeRequests)
+{
+    if (($request.Body.Keys -join ",") -ne
+        "name,description,schema,tenant_attribute_bindings,attributes" -or
+        @($request.Body.tenant_attribute_bindings).Count -ne 2 -or
+        @($request.Body.attributes).Count -ne 3)
+    {
+        throw "Shape request is not the exact full snapshot representation."
+    }
+    $attributeKeys = @($request.Body.attributes | ForEach-Object { $_.key })
+    if (($attributeKeys -join ",") -ne "document_no,purpose,comment")
+    {
+        throw "Shape-local attribute order is not canonical."
+    }
+    $documentNumber = @($request.Body.attributes | Where-Object { $_.key -eq "document_no" })[0]
+    $purpose = @($request.Body.attributes | Where-Object { $_.key -eq "purpose" })[0]
+    $comment = @($request.Body.attributes | Where-Object { $_.key -eq "comment" })[0]
+    if (@($request.Body.attributes | Where-Object {
+            [string]::IsNullOrWhiteSpace([string] $_.description)
+        }).Count -ne 0 -or
+        $documentNumber.source -ne "JSON_POINTER" -or
+        [string]::IsNullOrWhiteSpace($documentNumber.pointer) -or
+        -not $documentNumber.required -or
+        $purpose.source -ne "MANUAL" -or -not $purpose.required -or
+        $comment.source -ne "MANUAL" -or -not $comment.nullable)
+    {
+        throw "Shape snapshot does not cover inferred, required manual, and nullable manual attributes."
+    }
+}
+if (@($featureShapeRequests | Where-Object { $_.Method -eq "PUT" } |
+        Where-Object { @($_.Body.attributes[1].enum_values).Count -ne 4 }).Count -ne 0)
+{
+    throw "Shape revisions did not receive a distinct immutable attribute snapshot."
+}
+
+$zeroCatalogTenant = New-FeatureSeedTenant -Key "zero" -DefinitionCount 0 -ShapeVersionCount 1
+$beforeZeroShape = $script:shapeRequests.Count
+Add-SeedTenantAttributeDefinitions -Tenant $zeroCatalogTenant
+Add-SeedShapes -Tenant $zeroCatalogTenant -Random (New-SeedRandom 102)
+$zeroRequest = $script:shapeRequests[$beforeZeroShape]
+if ($zeroCatalogTenant.AttributeDefinitions.Count -ne 0 -or
+    @($zeroRequest.Body.tenant_attribute_bindings).Count -ne 0)
+{
+    throw "Zero-definition tenant did not emit an exact empty binding list."
+}
+
+$capTenant = New-FeatureSeedTenant -Key "cap" -DefinitionCount 2 -ShapeVersionCount 100
+Add-SeedTenantAttributeDefinitions -Tenant $capTenant
+Add-SeedShapes -Tenant $capTenant -Random (New-SeedRandom 103)
+if ($capTenant.ShapeVersions.Count -ne 100 -or $capTenant.Shapes.Count -ne 94)
+{
+    throw "Persisted Shape-version cap fixture is not exactly 100 versions across 94 lineages."
+}
+
+$shapeShareTenants = [ordered]@{
+    feature = $featureTenant
+    zero = $zeroCatalogTenant
+    cap = $capTenant
+}
+$shapeShareDataset = [ordered]@{
+    ShapeShares = @(
+        @{ Owner = "feature"; Grantee = "zero"; VersionOrdinal = 0; Status = "ENABLED" },
+        @{ Owner = "feature"; Grantee = "cap"; VersionOrdinal = -1; Status = "DISABLED" },
+        @{ Owner = "feature"; Grantee = "feature"; VersionOrdinal = 0; ExpectedConflict = $true }
+    )
+}
+$shapeShareRecords = @(Add-SeedShapeShares -Tenants $shapeShareTenants -Dataset $shapeShareDataset)
+if ($shapeShareRecords.Count -ne 3 -or $featureTenant.ShapeShares.Count -ne 2 -or
+    @($shapeShareRecords | Where-Object { $_.Status -eq "ENABLED" }).Count -ne 1 -or
+    @($shapeShareRecords | Where-Object { $_.Status -eq "DISABLED" }).Count -ne 1 -or
+    @($shapeShareRecords | Where-Object { $_.Status -eq "REJECTED_SELF_SHARE" }).Count -ne 1)
+{
+    throw "Shape-share fixtures did not retain enabled, disabled, and rejected-self outcomes."
+}
+if ($script:shapeShareRequests.Count -ne 4 -or
+    @($script:shapeShareRequests | Where-Object { $_.Method -eq "PUT" }).Count -ne 3 -or
+    @($script:shapeShareRequests | Where-Object { $_.Method -eq "PATCH" }).Count -ne 1)
+{
+    throw "Shape-share API intent count is not three creates plus one exact status patch."
+}
+$disabledSharePatch = @($script:shapeShareRequests | Where-Object { $_.Method -eq "PATCH" })[0]
+if ($disabledSharePatch.Body.status -ne "DISABLED" -or
+    [string]::IsNullOrWhiteSpace($disabledSharePatch.Header["If-Match"]))
+{
+    throw "Disabled Shape share omitted its exact conditional status mutation."
+}
+$expectedExactIds = @($featureTenant.ShapeVersions[0].Id, $featureTenant.ShapeVersions[-1].Id)
+$persistedExactIds = @($shapeShareRecords | Where-Object { -not $_.ExpectedConflict } |
+    ForEach-Object { $_.ShapeVersionId })
+if (($persistedExactIds -join ",") -ne ($expectedExactIds -join ","))
+{
+    throw "Shape shares did not use the retained exact Shape-version UUIDs."
+}
+
+$featureTenant["AccessToken"] = "offline-token"
+$recipientTenant = [ordered]@{
+    Key = "receiver"; CanonicalAlias = "receiver:canonical"; TenantId = "receiver-tenant"
+}
+$documentTenants = [ordered]@{ feature = $featureTenant; receiver = $recipientTenant }
+$documentDataset = [ordered]@{ TrafficWeights = @{ feature = @{ receiver = 1 } } }
+$documentResult = Invoke-SeedDocumentChunk -Tenant $featureTenant -Tenants $documentTenants `
+    -Dataset $documentDataset -Seed 104 -StartOrdinal 0 -Count 12
+if ($documentResult.Sent -ne 12 -or $script:documentBodies.Count -ne 12)
+{
+    throw "Offline exact-Shape Document chunk did not persist all 12 mocked sends."
+}
+$script:documentExpiryFixture = $true
+$featureTenant.AccessToken = "expired-document-token"
+$expiryResult = Invoke-SeedDocumentChunk -Tenant $featureTenant -Tenants $documentTenants `
+    -Dataset $documentDataset -Seed 105 -StartOrdinal 12 -Count 1 -Password "local-test-password"
+if ($expiryResult.Sent -ne 1 -or $script:documentExpiryCalls -ne 2 -or
+    $script:documentExpiryKeys[0] -ne $script:documentExpiryKeys[1] -or
+    $featureTenant.AccessToken -ne "offline-access-token")
+{
+    throw "Document chunk did not refresh and idempotently replay exactly once on AUTH_TOKEN_EXPIRED."
+}
+$script:documentExpiryFixture = $false
+$script:documentRejectFixture = $true
+$documentRejectCaught = $false
+try
+{
+    [void] (Invoke-SeedDocumentChunk -Tenant $featureTenant -Tenants $documentTenants `
+        -Dataset $documentDataset -Seed 106 -StartOrdinal 13 -Count 1 -Password "local-test-password")
+}
+catch
+{
+    $documentRejectCaught = $_.Exception.Message -match "DOCUMENT_FIXTURE_REJECTED"
+}
+if (-not $documentRejectCaught)
+{
+    throw "Document chunk silently accepted a rejected configured volume send."
+}
+$script:documentRejectFixture = $false
+$ownedExactIds = @($featureTenant.ShapeVersions | ForEach-Object { $_.Id })
+$currentExactIds = @($featureTenant.Shapes | ForEach-Object { $_.Id })
+$sentExactIds = New-Object System.Collections.ArrayList
+$explicitNullSeen = $false
+$missingOptionalSeen = $false
+$manualStringSeen = $false
+foreach ($body in $script:documentBodies)
+{
+    if (($body.Keys -join ",") -ne
+        "recipients,cc,shape_version_id,attributes,data,delivery_guarantee" -or
+        $body.Contains("subject") -or $body.Contains("shape") -or $body.Contains("sender") -or
+        $body.shape_version_id -notin $ownedExactIds)
+    {
+        throw "Document body is not the exact owner-controlled subject-free envelope."
+    }
+    $inferredValue = @(
+        "numero", "numero_ordine", "numero_ddt", "cmr", "mrn", "lotto", "protocollo", "ordine_riferimento"
+    ) | ForEach-Object {
+        if ($body.data.ContainsKey($_)) { [string] $body.data[$_] }
+    } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($inferredValue) -or
+        $inferredValue -notmatch '^(?! )(?!.* $)[-A-Za-z0-9._~ ]{1,50}$')
+    {
+        throw "Generated document_no does not satisfy the published attribute-value grammar."
+    }
+    [void] $sentExactIds.Add($body.shape_version_id)
+    if (-not $body.attributes.Contains("purpose") -or
+        $body.attributes.purpose -notin @("STANDARD", "EXPRESS", "AUDIT") -or
+        $body.attributes.Contains("document_no"))
+    {
+        throw "Document manual map omitted required enum purpose or overrode inferred document_no."
+    }
+
+    if ($body.attributes.Contains("comment"))
+    {
+        if ($null -eq $body.attributes.comment) { $explicitNullSeen = $true }
+        else { $manualStringSeen = $true }
+    }
+    else { $missingOptionalSeen = $true }
+
+    $shapeVersion = @($featureTenant.ShapeVersions |
+        Where-Object { $_.Id -eq $body.shape_version_id })[0]
+    $template = @($script:SeedShapeCatalog |
+        Where-Object { $_.Name -eq $shapeVersion.TemplateName })[0]
+    $pointerField = $template.AttributePointer.Substring(1)
+    if (-not $body.data.ContainsKey($pointerField))
+    {
+        throw "Document payload cannot infer required document_no through '$($template.AttributePointer)'."
+    }
+}
+if (-not $explicitNullSeen -or -not $missingOptionalSeen -or -not $manualStringSeen -or
+    @($sentExactIds | Where-Object { $_ -notin $currentExactIds }).Count -eq 0)
+{
+    throw "Document chunk missed nullable, missing-optional, manual-string, or old-version coverage."
+}
+
+$featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count + 1
+Add-SeedPovs -Tenant $featureTenant -Random (New-SeedRandom 105)
+if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count -or
+    $script:povRequests.Count -ne $script:SeedPovCatalog.Count)
+{
+    throw "POV seed did not create every V2 filter template."
+}
+$seenAttributeOps = New-Object System.Collections.ArrayList
+$exactShapeLeafCount = 0
+foreach ($request in $script:povRequests)
+{
+    $filter = $request.Body.filter
+    foreach ($leaf in @($filter.and))
+    {
+        if ($leaf.Contains("field"))
+        {
+            if ($leaf.field -ne "doc_shape_version_id" -or $leaf.op -ne "eq" -or
+                $leaf.value -notin $ownedExactIds)
+            {
+                throw "POV exact Shape leaf is not an owned external ROW UUID equality."
+            }
+            $exactShapeLeafCount++
+            continue
+        }
+        if (-not $leaf.Contains("attribute") -or
+            $leaf.attribute -notin @("purpose", "comment") -or
+            $leaf.op -notin @("eq", "in", "exists", "is_missing", "is_null"))
+        {
+            throw "POV attribute leaf is outside the exact V2 seed contract."
+        }
+        [void] $seenAttributeOps.Add($leaf.op)
+        if ($leaf.op -in @("eq", "in"))
+        {
+            if (-not $leaf.Contains("value")) { throw "POV comparison leaf omitted its value." }
+        }
+        elseif ($leaf.Contains("value"))
+        {
+            throw "POV unary attribute leaf unexpectedly contains a value."
+        }
+    }
+}
+$expectedOps = @("eq", "exists", "in", "is_missing", "is_null")
+if ((@($seenAttributeOps | Sort-Object -Unique) -join ",") -ne ($expectedOps -join ",") -or
+    $exactShapeLeafCount -ne @($script:SeedPovCatalog | Where-Object {
+        $_.Contains("UseExactShape") -and $_.UseExactShape
+    }).Count)
+{
+    throw "POV seed did not cover all five attribute operators and every declared exact Shape leaf."
+}
+$povJson = ConvertTo-SeedJson @($script:povRequests | ForEach-Object { $_.Body.filter })
+if ($povJson -match '"field":"(doc_shape|doc_subject)"' -or $povJson -match '"subject"')
+{
+    throw "POV seed retained a text Shape or document-subject field."
+}
+
+$script:queueReadRequests.Clear()
+Invoke-SeedPhaseReads -Tenants ([ordered]@{ feature = $featureTenant }) `
+    -Password "local-test-password" -MaxPagesPerPov 1
+$customQueueProbes = @($script:queueReadRequests | Where-Object { $_ -like "*/?pov=*" })
+if ($customQueueProbes.Count -ne $featureTenant.Povs.Count -or
+    $script:queueReadRequests.Count -ne ($featureTenant.Povs.Count + 1))
+{
+    throw "Queue phase did not evaluate every custom V2 POV plus the default assignment."
+}
+
 $rotationTenant = [ordered]@{
     Key = "rotation"; Credentialed = New-Object System.Collections.ArrayList
     Definition = [ordered]@{ Credentialed = 1 }
@@ -181,12 +873,70 @@ if ($rotationTenant.Identities[1].CredentialExpiresAt -ne "2027-03-01T00:00:00Z"
     throw "Credential rotation assertions did not retain exact non-secret metadata."
 }
 
+$domainTenant = [ordered]@{
+    Key = "domain"; TenantId = 41; Aliases = New-Object System.Collections.ArrayList
+    PublishedAddresses = New-Object System.Collections.ArrayList
+    CapHits = New-Object System.Collections.ArrayList
+    Definition = [ordered]@{
+        Aliases = 2
+        DomainAliases = @(@{ Value = "requested.example.test"; State = "REQUESTED" })
+        EmailAliases = @()
+        VatId = $null
+    }
+}
+Add-SeedAliases -Tenant $domainTenant -Random (New-SeedRandom 1)
+$storedDomain = @($domainTenant.Aliases)[0]
+if ($domainTenant.Aliases.Count -ne 1 -or $storedDomain.Type -ne "DOMAIN" -or
+    $storedDomain.State -ne "REQUESTED" -or
+    $storedDomain.RecordName -ne "_schemalane-challenge.requested.example.test" -or
+    $storedDomain.PSObject.Properties["record_value"])
+{
+    throw "DOMAIN create parsing retained the wrong metadata or leaked its one-time record value."
+}
+
+$script:claimCountCalls = 0
+function Invoke-SeedSql
+{
+    param([string] $Sql, [switch] $Quiet)
+    if ($Sql -like "*fn_alias_registry_resolve*") { return "99" }
+    if ($Sql -notlike "*alias_domain_challenge*") { throw "Unexpected DOMAIN SQL proof." }
+    $script:claimCountCalls++
+    return "0|0"
+}
+$claimant = [ordered]@{ Key = "claimant"; TenantId = 99; CanonicalAlias = "claimant" }
+Assert-SeedClaimedDomainRejected -Claimant $claimant -Domain "verified.example.test"
+if ($script:claimCountCalls -ne 2)
+{
+    throw "Claimed DOMAIN proof did not close-loop both before and after row counts."
+}
+
+$phaseText = Get-Content -LiteralPath (Join-Path $seedRoot "Seed-Phases.ps1") -Raw -Encoding UTF8
+foreach ($required in @(
+    "ARRAY[(SELECT challenge.challenge_hash",
+    "ALTER TABLE de_schema.alias_domain_challenge NO FORCE ROW LEVEL SECURITY",
+    "ALTER TABLE de_schema.alias_domain_challenge FORCE ROW LEVEL SECURITY",
+    "challenge.expires_at <= NOW()",
+    "ALIAS_ALREADY_CLAIMED",
+    "Remove-Variable -Name oneTimeRecordValue"
+))
+{
+    if (-not $phaseText.Contains($required)) { throw "DOMAIN seed contract omitted '$required'." }
+}
+
 $tenant = [ordered]@{
     Key = "fixture"; DisplayName = "Fixture"; Type = "COMPANY"; TenantId = 1
     Email = "fixture@example.test"
     Definition = [ordered]@{ Note = "fixture" }
     CanonicalAlias = "fixture"; DefaultPovId = "pov"; AdminRoleId = "role"
-    Aliases = @(); Roles = @(); Povs = @(); Shapes = @(); Groups = @(); CapHits = @()
+    Aliases = @([pscustomobject]@{
+        Id = "domain-id"; Type = "DOMAIN"; Value = "requested.example.test"
+        State = "REQUESTED"; RecordName = "_schemalane-challenge.requested.example.test"
+        ChallengeExpiresAt = "2027-05-01T00:00:00Z"
+    }); Roles = @(); Povs = @(); Groups = @(); CapHits = @()
+    Shapes = @($featureTenant.Shapes[0])
+    ShapeVersions = @($featureTenant.ShapeVersions[0])
+    ShapeShares = @($featureTenant.ShapeShares[0])
+    AttributeDefinitions = @($featureTenant.AttributeDefinitions[0])
     PublishedAddresses = @(); Credentialed = @();
     Identities = @(
         [pscustomobject]@{
@@ -203,20 +953,38 @@ $tenants = [ordered]@{ fixture = $tenant }
 $temporaryManifest = Join-Path ([IO.Path]::GetTempPath()) ("seed-contract-{0}.json" -f [Guid]::NewGuid())
 try
 {
-    Export-SeedManifest -Tenants $tenants -ShareRecords @() -Password "local-test-password" `
+    Export-SeedManifest -Tenants $tenants -ShareRecords $shapeShareRecords -Password "local-test-password" `
         -Path $temporaryManifest -BaseUrl "http://localhost:8080/api" | Out-Null
     $manifestText = Get-Content -LiteralPath $temporaryManifest -Raw -Encoding UTF8
     $manifest = $manifestText | ConvertFrom-Json
     $accounts = @($manifest.tenants[0].service_accounts)
     if ($accounts.Count -ne 2 -or $accounts[0].method -ne "API_KEY" -or
         $accounts[1].method -ne "OAUTH2" -or
-        $accounts[0].credential_expires_at -ne "2027-01-01T00:00:00Z")
+        ([DateTimeOffset] $accounts[0].credential_expires_at).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss'Z'") -ne
+            "2027-01-01T00:00:00Z")
     {
         throw "Manifest service-account projection is not exact."
     }
     if ($manifestText -match '"(api_key|client_secret)"\s*:')
     {
         throw "Manifest contains a raw machine-credential field."
+    }
+    $domainProjection = @($manifest.tenants[0].domain_aliases)
+    if ($domainProjection.Count -ne 1 -or $domainProjection[0].state -ne "REQUESTED" -or
+        $domainProjection[0].record_name -ne "_schemalane-challenge.requested.example.test" -or
+        $manifestText -match '"record_value"\s*:' -or
+        $manifestText.Contains("schemalane-domain-verification="))
+    {
+        throw "Manifest DOMAIN projection is incomplete or contains one-time verification material."
+    }
+    if ($manifest.tenants[0].shape_versions[0].id -ne $featureTenant.ShapeVersions[0].Id -or
+        $manifest.tenants[0].attribute_definitions[0].stable_id -ne
+            $featureTenant.AttributeDefinitions[0].StableId -or
+        $manifest.tenants[0].counts.shapes -ne 1 -or
+        $manifest.tenants[0].counts.shape_lineages -ne 1 -or
+        @($manifest.shares | Where-Object { $_.Kind -eq "SHAPE" }).Count -ne 3)
+    {
+        throw "Manifest omitted exact Shape versions, tenant definitions, or Shape-share outcomes."
     }
 }
 finally
@@ -227,4 +995,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, exact schema guard, Fast/Full method mix, lifetimes, AK/O2 rotation/history assertions, password-null expiry, and secret-safe manifest."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V071 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, exact Shape/eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."

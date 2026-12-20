@@ -27,8 +27,8 @@ revision produces the same graph.
 .PARAMETER SkipReset
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
-database must already expose the exact published V001..V053 inventory and identity credential-expiry
-catalog contract or the seed aborts.
+database must already expose the exact published V001..V071 inventory, identity credential-expiry,
+hashed DOMAIN-verification, and document-attribute/Shape-sharing contracts or the seed aborts.
 
 .EXAMPLE
 .\seed-ui.ps1
@@ -47,7 +47,6 @@ param(
     [int] $HealthTimeoutSeconds = 120,
     [int] $BackdateDays = 90,
     [string] $ManifestPath,
-    [string] $PostgresContainer = "doc-exchange-postgres",
     [switch] $SkipReset,
     [switch] $SkipPostmanEnvironment
 )
@@ -73,7 +72,7 @@ if ([string]::IsNullOrWhiteSpace($ManifestPath))
 }
 
 Initialize-SeedHttp -BaseUrl $BaseUrl -BrowserOrigin $BrowserOrigin
-Initialize-SeedSql -DatabaseRepository $DatabaseRepository -Container $PostgresContainer
+Initialize-SeedSql -DatabaseRepository $DatabaseRepository
 
 # --- Phase 0: reset and health ------------------------------------------------------------------
 
@@ -126,8 +125,8 @@ Write-SeedStep "QA is UP with database health UP"
 
 if (-not (Test-SeedDatabaseReachable))
 {
-    throw ("Cannot reach the migrated local QA database through the '$PostgresContainer' psql client. " +
-        "The alias-promotion and backdating passes need the same database used by the application.")
+    throw ("Cannot reach the migrated local QA database through the native PostgreSQL 18 psql client. " +
+        "The alias-promotion and backdating passes need localhost:5433, the same database used by the application.")
 }
 
 $databaseContractState = (Invoke-SeedSql -Sql @"
@@ -149,9 +148,23 @@ WITH migration_contract AS (
     WHERE n.nspname = 'de_schema'
       AND t.relname = 'identity'
       AND c.conname = 'ck__identity__credential_expiry_shape'
+), domain_contract AS (
+    SELECT
+        TO_REGCLASS('de_schema.alias_domain_challenge') IS NOT NULL AS challenge_table,
+        EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'de_schema' AND table_name = 'alias_domain_challenge'
+              AND column_name = 'challenge_hash' AND data_type = 'bytea'
+        ) AND NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'de_schema' AND table_name = 'alias_domain_challenge'
+              AND column_name IN ('token', 'record_value', 'challenge_token')
+        ) AS secret_shape,
+        TO_REGPROCEDURE('de_schema.fn_alias_domain_challenge_create(integer,bigint,bigint,text,text,bytea,timestamp with time zone,bigint)') IS NOT NULL AS create_function,
+        TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL AS verify_function
 )
 SELECT CONCAT_WS('|',
-    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 53)) FROM migration_contract), FALSE),
+    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 71)) FROM migration_contract), FALSE),
     NOT EXISTS (SELECT 1 FROM de_schema.flyway_schema_history WHERE success = FALSE),
     (SELECT COUNT(*) = 1 FROM column_contract),
     COALESCE((SELECT data_type = 'timestamp with time zone'
@@ -166,18 +179,51 @@ SELECT CONCAT_WS('|',
         'Non-secret current-version credential metadata, independent of identity.expires_at: the exact API-key or OAuth2-service credential expiry, NULL when no expiring credential is represented, and never a replacement for validating the presented signed credential.'
         FROM pg_attribute a
         WHERE a.attrelid = 'de_schema.identity'::regclass
-          AND a.attname = 'credential_expires_at'), FALSE)
+          AND a.attname = 'credential_expires_at'), FALSE),
+    COALESCE((SELECT challenge_table FROM domain_contract), FALSE),
+    COALESCE((SELECT secret_shape FROM domain_contract), FALSE),
+    COALESCE((SELECT create_function FROM domain_contract), FALSE),
+    COALESCE((SELECT verify_function FROM domain_contract), FALSE),
+    EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'tenant_attribute_definition'
+    ),
+    EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'shape'
+          AND column_name = 'attributes'
+    ),
+    (
+        SELECT COUNT(*) = 2
+        FROM information_schema.columns
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'document'
+          AND column_name IN ('shape_version_id', 'attributes')
+    ),
+    EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'de_schema'
+          AND table_name = 'shape_share'
+    ),
+    TO_REGCLASS('de_schema.outbox_document') IS NOT NULL
+        AND TO_REGCLASS('de_schema.queue_ruleset') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'de_schema'::REGNAMESPACE
+            AND proname = 'route_turn'),
+    EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'queueworker_user' AND rolcanlogin)
 );
 "@ | Out-String).Trim()
 
-if ($databaseContractState -ne 't|t|t|t|t|t|t')
+if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
 {
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
-        "'t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway clean/migrate " +
-        "rebuilds exact V001..V053 with identity.credential_expires_at and " +
-        "ck__identity__credential_expiry_shape before the service or UI reads identities.")
+        "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
+        "clean/migrate rebuilds exact V001..V071 with identity credential expiry, hashed DOMAIN " +
+        "verification, tenant attribute definitions, immutable Shape snapshots, exact Document " +
+        "Shape ids/attributes, explicit Shape shares, and document routing before the service or UI reads the database.")
 }
-Write-SeedStep "Published database contract V001..V053 with credential expiry is exact"
+Write-SeedStep "Published database contract V001..V071 with credential expiry, DOMAIN verification, and feature schema is exact"
 
 # --- Phases 1-8 ---------------------------------------------------------------------------------
 
@@ -190,6 +236,7 @@ Invoke-SeedPhaseTenantGraph -Tenants $tenants -Dataset $dataset -Password $Login
 Invoke-SeedPhaseAliasPromotion -Tenants $tenants
 $shareRecords = Invoke-SeedPhaseCrossTenant -Tenants $tenants -Dataset $dataset -Seed $Seed
 $documentsSent = Invoke-SeedPhaseDocuments -Tenants $tenants -Dataset $dataset -Seed $Seed -Password $LoginPassword
+Wait-SeedRouting
 Invoke-SeedPhaseBackdate -Days $BackdateDays
 Invoke-SeedPhaseReads -Tenants $tenants -Password $LoginPassword
 

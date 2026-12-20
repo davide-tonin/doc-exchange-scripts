@@ -3,12 +3,20 @@
 
 Set-StrictMode -Version 2.0
 
+# Invoke-WebRequest emits a full-screen progress record for every JSON response in PowerShell 7.
+# Besides making the long Full seed unreadable, the repeated host redraws can dwarf the actual
+# request output. The seeder has its own phase/step logging, so suppress only PowerShell progress.
+$ProgressPreference = "SilentlyContinue"
+
 $script:SeedStats = [ordered]@{
     Requests     = 0
     Retries      = 0
     RateLimited  = 0
     Failures     = 0
 }
+$script:SeedTenantLoginPasswords = @{}
+$script:SeedApiHttpClient = $null
+$script:SeedApiHttpHandler = $null
 
 function Write-SeedPhase
 {
@@ -40,11 +48,30 @@ function ConvertTo-SeedJson
 
 function Read-SeedErrorBody
 {
-    param($Exception)
+    param($ErrorValue)
     try
     {
-        $response = $Exception.Response
+        $exception = $ErrorValue
+        if ($ErrorValue -is [System.Management.Automation.ErrorRecord])
+        {
+            # PowerShell 7 consumes HttpResponseMessage.Content before throwing and preserves
+            # the problem body on the ErrorRecord instead. Read that first; the response stream
+            # is normally empty by the time catch executes.
+            $details = [string] $ErrorValue.ErrorDetails.Message
+            if (-not [string]::IsNullOrWhiteSpace($details)) { return $details }
+            $exception = $ErrorValue.Exception
+        }
+
+        $response = $exception.Response
         if ($null -eq $response) { return "" }
+        # PowerShell 7 surfaces failed Invoke-WebRequest responses as HttpResponseMessage;
+        # Windows PowerShell 5.1 uses HttpWebResponse. Support both so API contract drift
+        # always includes the server's problem body in the seed failure.
+        if ($response.PSObject.Properties["Content"] -and $null -ne $response.Content -and
+            $response.Content.PSObject.Methods["ReadAsStringAsync"])
+        {
+            return $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
         $stream = $response.GetResponseStream()
         $reader = New-Object System.IO.StreamReader($stream)
         $text = $reader.ReadToEnd()
@@ -54,6 +81,94 @@ function Read-SeedErrorBody
     catch
     {
         return ""
+    }
+}
+
+function Get-SeedHeaderValue
+{
+    param(
+        $Headers,
+        [Parameter(Mandatory = $true)] [string] $Name
+    )
+
+    if ($null -eq $Headers) { return $null }
+
+    $value = $null
+    try { $value = $Headers[$Name] } catch { return $null }
+    if ($null -eq $value) { return $null }
+    if ($value -is [string]) { return $value }
+
+    # Windows PowerShell exposes a scalar string here, while PowerShell 7's
+    # HttpResponseHeaders indexer exposes string[]. Always return one wire value so a later
+    # If-Match/Location use cannot turn into the literal invalid header "System.String[]".
+    $values = @($value)
+    if ($values.Count -eq 0 -or $null -eq $values[0]) { return $null }
+    return $values[0].ToString()
+}
+
+function Invoke-SeedRawHttp
+{
+    param(
+        [Parameter(Mandatory = $true)] [string] $Uri,
+        [Parameter(Mandatory = $true)] [string] $Method,
+        [Parameter(Mandatory = $true)] [hashtable] $Headers,
+        [byte[]] $BodyBytes,
+        [string] $ContentType,
+        [int] $TimeoutSec = 60
+    )
+
+    if ($null -eq $script:SeedApiHttpClient)
+    {
+        throw "Seed HTTP is not initialized. Call Initialize-SeedHttp first."
+    }
+    $httpMethod = New-Object System.Net.Http.HttpMethod -ArgumentList $Method
+    $request = New-Object System.Net.Http.HttpRequestMessage($httpMethod, $Uri)
+    if ($null -ne $BodyBytes)
+    {
+        $content = New-Object System.Net.Http.ByteArrayContent -ArgumentList (, $BodyBytes)
+        if (-not [string]::IsNullOrWhiteSpace($ContentType))
+        {
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse(
+                $ContentType)
+        }
+        $request.Content = $content
+    }
+    foreach ($key in $Headers.Keys)
+    {
+        [void] $request.Headers.TryAddWithoutValidation([string] $key, [string] $Headers[$key])
+    }
+    $cancellation = New-Object System.Threading.CancellationTokenSource
+    $cancellation.CancelAfter([TimeSpan]::FromSeconds($TimeoutSec))
+    try
+    {
+        $response = $script:SeedApiHttpClient.SendAsync(
+            $request, $cancellation.Token).GetAwaiter().GetResult()
+        try
+        {
+            $responseHeaders = @{}
+            foreach ($item in $response.Headers)
+            {
+                $responseHeaders[$item.Key] = @($item.Value)
+            }
+            foreach ($item in $response.Content.Headers)
+            {
+                $responseHeaders[$item.Key] = @($item.Value)
+            }
+            return [pscustomobject]@{
+                Status = [int] $response.StatusCode
+                Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                Headers = $responseHeaders
+            }
+        }
+        finally
+        {
+            if ($null -ne $response) { $response.Dispose() }
+        }
+    }
+    finally
+    {
+        $cancellation.Dispose()
+        $request.Dispose()
     }
 }
 
@@ -95,101 +210,90 @@ function Invoke-SeedApi
         if ($Token) { $headers["Authorization"] = "Bearer $Token" }
         if ($BasicCredential) { $headers["Authorization"] = "Basic $BasicCredential" }
 
-        $arguments = @{
-            Uri             = $uri
-            Method          = $Method
-            Headers         = $headers
-            UseBasicParsing = $true
-            TimeoutSec      = $TimeoutSec
-            ErrorAction     = "Stop"
-        }
+        $bodyBytes = $null
+        $contentType = $null
         if ($null -ne $Body)
         {
             # Explicit UTF-8 bytes: PS 5.1 would otherwise send the body as Latin-1 and
             # mangle every accented display name in the dataset.
             $json = ConvertTo-SeedJson $Body
-            $arguments["Body"] = [Text.Encoding]::UTF8.GetBytes($json)
-            $arguments["ContentType"] = "application/json; charset=utf-8"
+            $bodyBytes = [Text.Encoding]::UTF8.GetBytes($json)
+            $contentType = "application/json; charset=utf-8"
         }
 
         try
         {
             $script:SeedStats.Requests++
-            $response = Invoke-WebRequest @arguments
-            $parsed = $null
-            if ($response.Content -and $response.Content.Trim().Length -gt 0)
-            {
-                try { $parsed = $response.Content | ConvertFrom-Json } catch { $parsed = $null }
-            }
-            return [pscustomobject]@{
-                Status   = [int] $response.StatusCode
-                Json     = $parsed
-                ETag     = $response.Headers["ETag"]
-                Location = $response.Headers["Location"]
-                Ok       = $true
-            }
+            $response = Invoke-SeedRawHttp -Uri $uri -Method $Method -Headers $headers `
+                -BodyBytes $bodyBytes -ContentType $contentType -TimeoutSec $TimeoutSec
         }
         catch
         {
-            $exception = $_.Exception
-            $status = 0
-            if ($exception.PSObject.Properties["Response"] -and $null -ne $exception.Response)
-            {
-                $status = [int] $exception.Response.StatusCode
-            }
-            $bodyText = Read-SeedErrorBody $exception
-
-            if ($status -eq 429)
-            {
-                $script:SeedStats.RateLimited++
-                $wait = 2
-                try
-                {
-                    $retryAfter = $exception.Response.Headers["Retry-After"]
-                    if ($retryAfter) { $wait = [Math]::Max(1, [int] $retryAfter) }
-                }
-                catch { $wait = 2 }
-                Write-SeedWarn "rate limited on $Context; waiting ${wait}s"
-                Start-Sleep -Seconds $wait
-                continue
-            }
-
-            if ($AllowStatus -contains $status)
-            {
-                $parsed = $null
-                if ($bodyText) { try { $parsed = $bodyText | ConvertFrom-Json } catch { $parsed = $null } }
-                return [pscustomobject]@{
-                    Status   = $status
-                    Json     = $parsed
-                    ETag     = $null
-                    Location = $null
-                    Ok       = $false
-                }
-            }
-
-            $transient = ($status -ge 500) -or ($status -eq 0)
-            if ($transient -and $attempt -lt $MaxAttempts)
+            if ($attempt -lt $MaxAttempts)
             {
                 $script:SeedStats.Retries++
                 $backoff = [Math]::Pow(2, $attempt)
-                Write-SeedWarn "$Context failed with status $status; retry $attempt in ${backoff}s"
+                Write-SeedWarn "$Context transport failed; retry $attempt in ${backoff}s"
                 Start-Sleep -Seconds $backoff
                 continue
             }
-
             $script:SeedStats.Failures++
-            $transportDetail = ""
-            if ($status -eq 0)
-            {
-                $transportDetail = $exception.Message
-                if ($exception.InnerException -and $exception.InnerException.Message)
-                {
-                    $transportDetail = "$transportDetail | $($exception.InnerException.Message)"
-                }
-            }
-            throw ("{0} -> {1} {2} failed with status {3}: {4}{5}" -f `
-                $Context, $Method, $Path, $status, $bodyText, $transportDetail)
+            throw ("{0} -> {1} {2} transport failed: {3}" -f `
+                $Context, $Method, $Path, $_.Exception.Message)
         }
+
+        $status = [int] $response.Status
+        $bodyText = [string] $response.Body
+        $parsed = $null
+        if (-not [string]::IsNullOrWhiteSpace($bodyText))
+        {
+            try { $parsed = $bodyText | ConvertFrom-Json } catch { $parsed = $null }
+        }
+        if ($status -ge 200 -and $status -lt 300)
+        {
+            return [pscustomobject]@{
+                Status   = $status
+                Json     = $parsed
+                ETag     = Get-SeedHeaderValue -Headers $response.Headers -Name "ETag"
+                Location = Get-SeedHeaderValue -Headers $response.Headers -Name "Location"
+                Ok       = $true
+            }
+        }
+        if ($status -eq 429)
+        {
+            $script:SeedStats.RateLimited++
+            $wait = 2
+            try
+            {
+                $retryAfter = Get-SeedHeaderValue -Headers $response.Headers -Name "Retry-After"
+                if ($retryAfter) { $wait = [Math]::Max(1, [int] $retryAfter) }
+            }
+            catch { $wait = 2 }
+            Write-SeedWarn "rate limited on $Context; waiting ${wait}s"
+            Start-Sleep -Seconds $wait
+            continue
+        }
+        if ($AllowStatus -contains $status)
+        {
+            return [pscustomobject]@{
+                Status   = $status
+                Json     = $parsed
+                ETag     = Get-SeedHeaderValue -Headers $response.Headers -Name "ETag"
+                Location = Get-SeedHeaderValue -Headers $response.Headers -Name "Location"
+                Ok       = $false
+            }
+        }
+        if ($status -ge 500 -and $attempt -lt $MaxAttempts)
+        {
+            $script:SeedStats.Retries++
+            $backoff = [Math]::Pow(2, $attempt)
+            Write-SeedWarn "$Context failed with status $status; retry $attempt in ${backoff}s"
+            Start-Sleep -Seconds $backoff
+            continue
+        }
+        $script:SeedStats.Failures++
+        throw ("{0} -> {1} {2} failed with status {3}: {4}" -f `
+            $Context, $Method, $Path, $status, $bodyText)
     }
 }
 
@@ -199,9 +303,22 @@ function Initialize-SeedHttp
         [Parameter(Mandatory = $true)] [string] $BaseUrl,
         [Parameter(Mandatory = $true)] [string] $BrowserOrigin
     )
-    $script:SeedBaseUrl = $BaseUrl.TrimEnd("/")
+    $baseBuilder = New-Object System.UriBuilder($BaseUrl.TrimEnd("/"))
+    # IntelliJ's local QA listener binds to IPv4 only. Windows resolves localhost to ::1 first,
+    # and both Invoke-WebRequest and HttpClient can spend an entire connection timeout there
+    # before trying 127.0.0.1. Normalize the equivalent loopback address once so every seed API
+    # path, not only the document-volume client, reaches the listener immediately.
+    if ($baseBuilder.Host -eq "localhost") { $baseBuilder.Host = "127.0.0.1" }
+    $script:SeedBaseUrl = $baseBuilder.Uri.AbsoluteUri.TrimEnd("/")
     $script:SeedBrowserOrigin = $BrowserOrigin
     [Net.ServicePointManager]::DefaultConnectionLimit = 32
+    Add-Type -AssemblyName System.Net.Http
+    if ($null -ne $script:SeedApiHttpClient) { $script:SeedApiHttpClient.Dispose() }
+    if ($null -ne $script:SeedApiHttpHandler) { $script:SeedApiHttpHandler.Dispose() }
+    $script:SeedApiHttpHandler = New-Object System.Net.Http.HttpClientHandler
+    $script:SeedApiHttpHandler.UseProxy = $false
+    $script:SeedApiHttpClient = New-Object System.Net.Http.HttpClient -ArgumentList $script:SeedApiHttpHandler
+    $script:SeedApiHttpClient.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
 }
 
 function Get-SeedStats
@@ -238,6 +355,57 @@ Proves an application-issued OAuth2 client credential without retaining its bear
 The raw client secret remains in this call frame only. Neither it nor the returned access token is
 written to the seed manifest, console, environment, or caller-owned state.
 #>
+function Invoke-SeedOauth2TokenHttp
+{
+    param(
+        [Parameter(Mandatory = $true)] [string] $EncodedCredential,
+        [int] $TimeoutSec = 60
+    )
+
+    # Windows PowerShell 5.1 consumes an Invoke-WebRequest error response before catch runs:
+    # ErrorDetails is null and HttpWebResponse.GetResponseStream() is already empty. Use the same
+    # bounded HttpClient transport on both PowerShell hosts so rejection proofs can inspect the
+    # authoritative OAuth2 body before the response is disposed.
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    $request = New-Object System.Net.Http.HttpRequestMessage(
+        [System.Net.Http.HttpMethod]::Post, "$script:SeedBaseUrl/v1/oauth2/token")
+    $bytes = [Text.Encoding]::UTF8.GetBytes("grant_type=client_credentials")
+    $content = New-Object System.Net.Http.ByteArrayContent -ArgumentList (, $bytes)
+    $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse(
+        "application/x-www-form-urlencoded")
+    $request.Content = $content
+    [void] $request.Headers.TryAddWithoutValidation("Accept", "application/json")
+    [void] $request.Headers.TryAddWithoutValidation("Authorization", "Basic $EncodedCredential")
+    $cancellation = New-Object System.Threading.CancellationTokenSource
+    $cancellation.CancelAfter([TimeSpan]::FromSeconds($TimeoutSec))
+    try
+    {
+        $response = $client.SendAsync($request, $cancellation.Token).GetAwaiter().GetResult()
+        try
+        {
+            return [pscustomobject]@{
+                Status = [int] $response.StatusCode
+                Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            }
+        }
+        finally
+        {
+            if ($null -ne $response) { $response.Dispose() }
+        }
+    }
+    finally
+    {
+        $cancellation.Dispose()
+        $request.Dispose()
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
 function Assert-SeedOauth2ClientCredential
 {
     param(
@@ -248,18 +416,15 @@ function Assert-SeedOauth2ClientCredential
 
     $pair = "{0}:{1}" -f $ClientId, $ClientSecret
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
-    $headers = @{
-        "Accept" = "application/json"
-        "Authorization" = "Basic $encoded"
-    }
     try
     {
         $script:SeedStats.Requests++
-        $response = Invoke-WebRequest -Uri "$script:SeedBaseUrl/v1/oauth2/token" -Method POST `
-            -Headers $headers -Body ([Text.Encoding]::UTF8.GetBytes("grant_type=client_credentials")) `
-            -ContentType "application/x-www-form-urlencoded" -UseBasicParsing -TimeoutSec 60 `
-            -ErrorAction Stop
-        $body = $response.Content | ConvertFrom-Json
+        $response = Invoke-SeedOauth2TokenHttp -EncodedCredential $encoded
+        if ($response.Status -lt 200 -or $response.Status -ge 300)
+        {
+            throw "OAuth2 token endpoint returned status $($response.Status)."
+        }
+        $body = $response.Body | ConvertFrom-Json
         if ([string]::IsNullOrWhiteSpace($body.access_token) -or $body.token_type -ne "Bearer")
         {
             throw "OAuth2 token response did not contain the expected access-only bearer contract."
@@ -289,22 +454,23 @@ function Assert-SeedOauth2ClientCredentialRejected
     try
     {
         $script:SeedStats.Requests++
-        Invoke-WebRequest -Uri "$script:SeedBaseUrl/v1/oauth2/token" -Method POST `
-            -Headers @{ "Accept" = "application/json"; "Authorization" = "Basic $encoded" } `
-            -Body ([Text.Encoding]::UTF8.GetBytes("grant_type=client_credentials")) `
-            -ContentType "application/x-www-form-urlencoded" -UseBasicParsing -TimeoutSec 60 `
-            -ErrorAction Stop | Out-Null
-        throw "Disabled OAuth2 credential unexpectedly minted a token."
+        $response = Invoke-SeedOauth2TokenHttp -EncodedCredential $encoded
     }
     catch
     {
-        $response = $_.Exception.Response
-        $status = if ($null -ne $response) { [int] $response.StatusCode } else { 0 }
-        $body = Read-SeedErrorBody $_.Exception
-        if ($status -eq 401 -and $body -match 'invalid_client') { return }
         $script:SeedStats.Failures++
         throw ("Disabled OAuth2 credential rejection proof failed for {0}." -f $Context)
     }
+    $invalidClient = $false
+    try
+    {
+        $problem = $response.Body | ConvertFrom-Json
+        $invalidClient = $problem.error -eq "invalid_client"
+    }
+    catch { $invalidClient = $false }
+    if ($response.Status -eq 401 -and $invalidClient) { return }
+    $script:SeedStats.Failures++
+    throw ("Disabled OAuth2 credential rejection proof failed for {0}." -f $Context)
 }
 
 <#
@@ -343,9 +509,42 @@ function Invoke-SeedTenantApi
         [int] $TimeoutSec = 60
     )
     $path = "/v1/tenants/{0}{1}" -f $Tenant.CanonicalAlias, $Route
-    return Invoke-SeedApi -Context ("{0} [{1}]" -f $Context, $Tenant.Key) -Method $Method -Path $path `
-        -Body $Body -Token $Tenant.AccessToken -Header $Header -AllowStatus $AllowStatus `
+    $fullContext = "{0} [{1}]" -f $Context, $Tenant.Key
+
+    # A Full tenant graph can exceed QA's short access-token lifetime on a slower machine.
+    # Capture 401 once without counting it as a failed seed request, refresh only the exact
+    # AUTH_TOKEN_EXPIRED contract, then replay the same request once with the caller's original
+    # status policy. Passwords stay only in script memory and never enter a tenant/manifest object.
+    $probeStatuses = @($AllowStatus + @(401) | Sort-Object -Unique)
+    $result = Invoke-SeedApi -Context $fullContext -Method $Method -Path $path `
+        -Body $Body -Token $Tenant.AccessToken -Header $Header -AllowStatus $probeStatuses `
         -MaxAttempts $MaxAttempts -TimeoutSec $TimeoutSec
+    if ($result.Status -ne 401) { return $result }
+
+    $problemCode = $null
+    if ($null -ne $result.Json -and $result.Json.PSObject.Properties["properties"] -and
+        $null -ne $result.Json.properties -and $result.Json.properties.PSObject.Properties["code"])
+    {
+        $problemCode = $result.Json.properties.code
+    }
+    if ($problemCode -eq "AUTH_TOKEN_EXPIRED")
+    {
+        if (-not $script:SeedTenantLoginPasswords.ContainsKey([string] $Tenant.Key))
+        {
+            $script:SeedStats.Failures++
+            throw "Session expired for tenant $($Tenant.Key), but no in-memory seed login is available."
+        }
+        Write-SeedWarn "session expired for $($Tenant.Key); reauthenticating and replaying once"
+        $Tenant.AccessToken = Get-SeedAccessToken -Email $Tenant.Email `
+            -Password $script:SeedTenantLoginPasswords[[string] $Tenant.Key]
+        return Invoke-SeedApi -Context $fullContext -Method $Method -Path $path `
+            -Body $Body -Token $Tenant.AccessToken -Header $Header -AllowStatus $AllowStatus `
+            -MaxAttempts $MaxAttempts -TimeoutSec $TimeoutSec
+    }
+
+    if ($AllowStatus -contains 401) { return $result }
+    $script:SeedStats.Failures++
+    throw "$fullContext -> $Method $path failed with unexpected status 401."
 }
 
 <#
@@ -358,6 +557,21 @@ legacy ServicePoint transport. Document chunks use one proxy-free HttpClient eac
 same idempotency key is retained across the two bounded attempts, so an ambiguous committed
 response is safe to retry.
 #>
+function Get-SeedDocumentUri
+{
+    param([Parameter(Mandatory = $true)] $Tenant)
+
+    # The local QA JVM binds explicitly to 127.0.0.1. On Windows, HttpClient can keep trying
+    # localhost's ::1 address until the per-attempt cancellation fires instead of falling back
+    # to IPv4. The ordinary PowerShell HTTP client does fall back, which makes this failure
+    # unique to the high-volume document path. Pin only a localhost base URL to the equivalent
+    # IPv4 loopback address; all other loopback addresses remain untouched.
+    $baseBuilder = New-Object System.UriBuilder($script:SeedBaseUrl)
+    if ($baseBuilder.Host -eq "localhost") { $baseBuilder.Host = "127.0.0.1" }
+    $documentBaseUrl = $baseBuilder.Uri.AbsoluteUri.TrimEnd("/")
+    return "{0}/v1/tenants/{1}/documents/" -f $documentBaseUrl, $Tenant.CanonicalAlias
+}
+
 function Invoke-SeedDocumentHttp
 {
     param(
@@ -369,7 +583,7 @@ function Invoke-SeedDocumentHttp
         [int] $MaxAttempts = 2
     )
 
-    $uri = "{0}/v1/tenants/{1}/documents/" -f $script:SeedBaseUrl, $Tenant.CanonicalAlias
+    $uri = Get-SeedDocumentUri -Tenant $Tenant
     $jsonBytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-SeedJson $Body))
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++)
     {
@@ -396,9 +610,24 @@ function Invoke-SeedDocumentHttp
                 {
                     return [pscustomobject]@{ Ok = $true; Status = $status }
                 }
-                if ($status -in @(400, 403, 409, 422))
+                if ($status -in @(400, 401, 403, 409, 422))
                 {
-                    return [pscustomobject]@{ Ok = $false; Status = $status }
+                    $errorCode = $null
+                    try
+                    {
+                        $problem = ConvertFrom-Json -InputObject $text
+                        if ($null -ne $problem.properties)
+                        {
+                            $errorCode = [string] $problem.properties.code
+                        }
+                    }
+                    catch { $errorCode = $null }
+                    # The chunk owns the one-time credential refresh so it can replay with the
+                    # same idempotency key. Returning 401 here also keeps an expected expiry out
+                    # of the final failure counter.
+                    return [pscustomobject]@{
+                        Ok = $false; Status = $status; ErrorCode = $errorCode; ErrorBody = $text
+                    }
                 }
                 if (($status -eq 429 -or $status -ge 500) -and $attempt -lt $MaxAttempts)
                 {
@@ -436,18 +665,18 @@ function Invoke-SeedDocumentHttp
 
 <#
 .SYNOPSIS
-Runs one SQL statement against the local QA database as the container superuser.
+Runs one SQL statement against the native local QA database.
 
 .DESCRIPTION
-Used only for the two things the API cannot express: promoting verifiable aliases through
-fn_alias_transition, and backdating document/trace timestamps. Refuses to run against
-anything but the local compose container.
+Used only for local fixture maintenance the API cannot express: promoting legacy verifiable
+aliases, publishing/expiring selected DOMAIN fixtures without reconstructing their raw DNS
+values, and backdating document/trace timestamps. Refuses to run against a non-loopback
+PostgreSQL endpoint.
 #>
 function Initialize-SeedSql
 {
     param(
-        [Parameter(Mandatory = $true)] [string] $DatabaseRepository,
-        [string] $Container = "doc-exchange-postgres"
+        [Parameter(Mandatory = $true)] [string] $DatabaseRepository
     )
 
     $configPath = Join-Path (Resolve-Path -LiteralPath $DatabaseRepository).Path "flyway.conf"
@@ -475,12 +704,26 @@ function Initialize-SeedSql
         throw "flyway.user and flyway.password are required in $configPath for seed SQL."
     }
 
-    # The container is only a disposable psql client. Connecting through host.docker.internal
-    # guarantees that direct seed SQL reaches the same localhost TCP endpoint as Flyway and the
-    # application, even when a native PostgreSQL service and Docker are both present.
+    # Prefer the installed PostgreSQL 18 client so the seed path has no dependency
+    # on the unrelated PostgreSQL 16 compose container.
+    $postgres18Psql = "C:\Program Files\PostgreSQL\18\bin\psql.exe"
+    if (Test-Path -LiteralPath $postgres18Psql)
+    {
+        $psqlSource = $postgres18Psql
+    }
+    else
+    {
+        $psql = Get-Command psql -ErrorAction SilentlyContinue
+        if ($null -eq $psql)
+        {
+            throw "PostgreSQL psql is not available on PATH or at $postgres18Psql."
+        }
+        $psqlSource = $psql.Source
+    }
+
     $script:SeedSqlConnection = [PSCustomObject]@{
-        Container = $Container
-        Host = 'host.docker.internal'
+        Psql = $psqlSource
+        Host = $matches['host']
         Port = [int] $matches['port']
         Database = $matches['database']
         User = $properties['flyway.user']
@@ -500,16 +743,35 @@ function Invoke-SeedSql
     }
     $connection = $script:SeedSqlConnection
     $arguments = @(
-        "exec", "-e", ("PGPASSWORD={0}" -f $connection.Password), $connection.Container,
-        "psql", "-h", $connection.Host, "-p", $connection.Port,
+        "-h", $connection.Host, "-p", $connection.Port,
         "-U", $connection.User, "-d", $connection.Database,
         "-v", "ON_ERROR_STOP=1", "-X", "-q", "-t", "-A",
         "-c", $Sql
     )
-    $output = & docker @arguments 2>&1
-    if ($LASTEXITCODE -ne 0)
+    $previousPgPassword = [Environment]::GetEnvironmentVariable("PGPASSWORD", "Process")
+    $previousErrorActionPreference = $ErrorActionPreference
+    try
     {
-        throw ("psql failed ({0}): {1}" -f $LASTEXITCODE, ($output -join "`n"))
+        $env:PGPASSWORD = $connection.Password
+        $ErrorActionPreference = "Continue"
+        $output = & $connection.Psql @arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally
+    {
+        $ErrorActionPreference = $previousErrorActionPreference
+        if ($null -eq $previousPgPassword)
+        {
+            Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        }
+        else
+        {
+            $env:PGPASSWORD = $previousPgPassword
+        }
+    }
+    if ($exitCode -ne 0)
+    {
+        throw ("psql failed ({0}): {1}" -f $exitCode, ($output -join "`n"))
     }
     if (-not $Quiet) { return $output }
     return $null

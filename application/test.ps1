@@ -13,5 +13,12 @@ if ($GradleArgs.Count -eq 0) {
 }
 
 & "$PSScriptRoot\..\database\Ensure-Docker.ps1"
-& "$repoRoot\gradlew.bat" @GradleArgs
-exit $LASTEXITCODE
+Push-Location $repoRoot
+try {
+    & ".\gradlew.bat" @GradleArgs
+    $gradleExitCode = $LASTEXITCODE
+}
+finally {
+    Pop-Location
+}
+exit $gradleExitCode

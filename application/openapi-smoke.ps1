@@ -7,7 +7,7 @@
 # is committed: build/ is gitignored.
 #
 # Prerequisites:
-#   1. The app is running and reachable at -BaseUrl (start it with .\run-app.ps1).
+#   1. The app is reachable at -BaseUrl, or -InputSpec points to a test-exported internal spec.
 #   2. Node/npx on PATH (the OpenAPI Generator CLI is fetched via npx; no global install needed).
 #
 # The generator + CLI-wrapper versions are PINNED below so the smoke is reproducible. Record the
@@ -17,10 +17,13 @@
 #   .\openapi-smoke.ps1
 #   .\openapi-smoke.ps1 -BasicUser user -BasicPassword $env:OPENAPI_SMOKE_PASSWORD
 #   .\openapi-smoke.ps1 -BaseUrl http://localhost:8080/api -GeneratorVersion 7.13.0
+#   .\openapi-smoke.ps1 -InputSpec C:\Temp\service\build\postman\openapi\internal.json
 
 param(
     [string] $ServiceRepository = "C:\\Users\\DavideTonin\\IdeaProjects\\doc-exchange-service",
     [string] $BaseUrl = "http://localhost:8080/api",
+    [string] $InputSpec,
+    [string] $GeneratorJar,
     [string] $BasicUser,
     [string] $BasicPassword,
     # Pinned OpenAPI Generator (the JAR that actually generates). Bump deliberately, not silently.
@@ -52,9 +55,17 @@ if (-not [string]::IsNullOrWhiteSpace($BasicUser)) {
     $requestHeaders["Authorization"] = "Basic $([Convert]::ToBase64String($basicBytes))"
 }
 
-$specUrl = "$BaseUrl/v3/api-docs/internal"
-Write-Host "Fetching internal OpenAPI spec from $specUrl"
-Invoke-WebRequest -Uri $specUrl -Headers $requestHeaders -OutFile $specFile -UseBasicParsing
+if ([string]::IsNullOrWhiteSpace($InputSpec)) {
+    $specUrl = "$BaseUrl/v3/api-docs/internal"
+    Write-Host "Fetching internal OpenAPI spec from $specUrl"
+    Invoke-WebRequest -Uri $specUrl -Headers $requestHeaders -OutFile $specFile -UseBasicParsing
+}
+else {
+    $sourceSpec = (Resolve-Path -LiteralPath $InputSpec).Path
+    if ($sourceSpec -ne [IO.Path]::GetFullPath($specFile)) {
+        Copy-Item -LiteralPath $sourceSpec -Destination $specFile
+    }
+}
 Write-Host "Saved internal spec to $specFile"
 $specInput = "build/internal-openapi.json"
 $cliConfig = "build/openapitools.json"
@@ -63,18 +74,55 @@ $cli = "@openapitools/openapi-generator-cli@$CliVersion"
 
 Push-Location $repoRoot
 try {
-    Write-Host "Pinning OpenAPI Generator to $GeneratorVersion (CLI wrapper $CliVersion)"
-    & npx --yes $cli --openapitools $cliConfig version-manager set $GeneratorVersion
-    if ($LASTEXITCODE -ne 0) { throw "openapi-generator-cli version-manager set failed" }
-
-    Write-Host "Validating $specFile"
-    & npx --yes $cli --openapitools $cliConfig validate -i $specInput
+    if ($GeneratorJar) {
+        $resolvedJar = (Resolve-Path -LiteralPath $GeneratorJar).Path
+        $actualVersion = (& java -jar $resolvedJar version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $actualVersion -ne $GeneratorVersion) {
+            throw "Local generator JAR does not match pinned version $GeneratorVersion"
+        }
+        & java -jar $resolvedJar validate -i $specInput
+    }
+    else {
+        Write-Host "Pinning OpenAPI Generator to $GeneratorVersion (CLI wrapper $CliVersion)"
+        & npx --yes $cli --openapitools $cliConfig version-manager set $GeneratorVersion
+        if ($LASTEXITCODE -ne 0) { throw "openapi-generator-cli version-manager set failed" }
+        & npx --yes $cli --openapitools $cliConfig validate -i $specInput
+    }
     if ($LASTEXITCODE -ne 0) { throw "internal spec failed OpenAPI validation" }
 
-    if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+    $resolvedOutput = [IO.Path]::GetFullPath($outDir)
+    $expectedOutput = [IO.Path]::GetFullPath((Join-Path $repoRoot "build/openapi-smoke"))
+    if ($resolvedOutput -ne $expectedOutput -or
+        -not $resolvedOutput.StartsWith($repoRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Generated output must remain inside the service build directory"
+    }
+    if (Test-Path -LiteralPath $resolvedOutput) {
+        $outputItem = Get-Item -LiteralPath $resolvedOutput
+        if ($outputItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to remove a linked generated-output directory"
+        }
+        Remove-Item -LiteralPath $resolvedOutput -Recurse -Force
+    }
     Write-Host "Generating typescript-angular models into $outDir"
-    & npx --yes $cli --openapitools $cliConfig generate -g typescript-angular -i $specInput -o $outDir
+    if ($GeneratorJar) { & java -jar $resolvedJar generate -g typescript-angular -i $specInput -o $outDir }
+    else { & npx --yes $cli --openapitools $cliConfig generate -g typescript-angular -i $specInput -o $outDir }
     if ($LASTEXITCODE -ne 0) { throw "typescript-angular smoke generation failed" }
+
+    foreach ($model in @("tenantAttributeDefinitionCreateRequest", "tenantAttributeDefinitionReplaceRequest",
+            "tenantAttributeDefinitionResponse", "shapeAttributeDefinitionRequest", "shapeAttributeResponse")) {
+        $modelFile = Join-Path $outDir "model/$model.ts"
+        $modelText = Get-Content -LiteralPath $modelFile -Raw
+        if ($modelText -notmatch '(?m)^\s*description:\s*string;\s*$') {
+            throw "Generated model $model must expose mandatory description: string"
+        }
+    }
+    foreach ($model in @("povCreateRequest", "povPatchRequest")) {
+        if ((Get-Content -LiteralPath (Join-Path $outDir "model/$model.ts") -Raw) -notmatch 'partition_id:\s*string') {
+            throw "Generated POV model must require partition_id"
+        }
+    }
+
 }
 finally {
     Pop-Location

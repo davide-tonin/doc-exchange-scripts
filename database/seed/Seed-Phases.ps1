@@ -210,12 +210,16 @@ function Invoke-SeedPhaseTenants
             PublishedAddresses = New-Object System.Collections.ArrayList
             Roles           = New-Object System.Collections.ArrayList
             Povs            = New-Object System.Collections.ArrayList
+            AttributeDefinitions = New-Object System.Collections.ArrayList
             Shapes          = New-Object System.Collections.ArrayList
+            ShapeVersions   = New-Object System.Collections.ArrayList
+            ShapeShares     = New-Object System.Collections.ArrayList
             Identities      = New-Object System.Collections.ArrayList
             Groups          = New-Object System.Collections.ArrayList
             Credentialed    = New-Object System.Collections.ArrayList
             CapHits         = New-Object System.Collections.ArrayList
         }
+        $script:SeedTenantLoginPasswords[[string] $definition.Key] = $Password
         $created[$definition.Key] = $tenant
         Write-SeedStep ("{0,-10} {1,-38} alias {2}" -f $definition.Key, $definition.DisplayName, $tenant.CanonicalAlias)
     }
@@ -256,6 +260,50 @@ function Add-SeedAliases
     # The canonical alias from bootstrap already counts against the cap of 25.
     $remaining = $target - 1
     if ($remaining -le 0) { return }
+
+    $domainDefinitions = @()
+    if ($definition.Contains("DomainAliases")) { $domainDefinitions = @($definition.DomainAliases) }
+    foreach ($domainDefinition in $domainDefinitions)
+    {
+        if ($remaining -le 0) { break }
+        $domain = ([string] $domainDefinition.Value).ToLowerInvariant()
+        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias DOMAIN" -Method POST `
+            -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $domain }
+        $response = $result.Json
+        if ($null -eq $response -or $response.type -ne "DOMAIN" -or
+            $response.value -ne $domain -or $response.status -ne "REQUESTED" -or
+            $null -eq $response.verification)
+        {
+            throw "DOMAIN create returned an unexpected public response for $domain."
+        }
+        $verification = $response.verification
+        $oneTimeRecordValue = [string] $verification.record_value
+        if ($verification.record_type -ne "TXT" -or
+            $verification.record_name -ne ("_schemalane-challenge.{0}" -f $domain) -or
+            $oneTimeRecordValue -notmatch '^schemalane-domain-verification=[A-Za-z0-9_-]{43}$' -or
+            [string]::IsNullOrWhiteSpace([string] $verification.expires_at))
+        {
+            throw "DOMAIN create returned malformed DNS verification instructions for $domain."
+        }
+
+        # The one-time value is validated and then deliberately discarded. Only non-secret
+        # metadata is retained for the UI fixture and manifest.
+        [void] $Tenant.Aliases.Add([pscustomobject]@{
+            Id = $response.id
+            Type = "DOMAIN"
+            Value = $domain
+            TargetState = [string] $domainDefinition.State
+            State = "REQUESTED"
+            RecordName = [string] $verification.record_name
+            ChallengeExpiresAt = [string] $verification.expires_at
+        })
+        Remove-Variable -Name oneTimeRecordValue
+        $response = $null
+        $result = $null
+        $remaining--
+        Write-SeedStep ("{0,-10} domain {1} requested ({2} fixture)" -f `
+            $Tenant.Key, $domain, $domainDefinition.State.ToString().ToLowerInvariant())
+    }
 
     foreach ($address in $definition.EmailAliases)
     {
@@ -330,20 +378,86 @@ function Add-SeedRoles
     }
 }
 
+function Add-SeedTenantAttributeDefinitions
+{
+    param($Tenant)
+
+    $target = [int] $Tenant.Definition.TenantAttributeDefinitions
+    if ($target -lt 0 -or $target -gt 2)
+    {
+        throw "Tenant '$($Tenant.Key)' requested $target attribute definitions; expected zero to two."
+    }
+
+    for ($i = 0; $i -lt $target; $i++)
+    {
+        $template = $script:SeedTenantAttributeDefinitionCatalog[$i]
+        $enumValues = $null
+        if ($null -ne $template.EnumValues) { $enumValues = @($template.EnumValues) }
+        $body = [ordered]@{
+            key         = $template.Key
+            description = $template.Description
+            kind        = $template.Kind
+            enum_values = $enumValues
+            required    = [bool] $template.Required
+            nullable    = [bool] $template.Nullable
+        }
+        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "tenant attribute definition" `
+            -Method POST -Route "/attribute-definitions/" -Body $body -AllowStatus @(409, 422)
+        if (-not $result.Ok)
+        {
+            [void] $Tenant.CapHits.Add("attribute-definition=$($result.Status)")
+            break
+        }
+
+        [void] $Tenant.AttributeDefinitions.Add([pscustomobject]@{
+            StableId  = $result.Json.stable_id
+            VersionId = $result.Json.version_id
+            Key       = $template.Key
+            Description = $template.Description
+            Kind      = $template.Kind
+            EnumValues = $enumValues
+            Required  = [bool] $template.Required
+            Nullable  = [bool] $template.Nullable
+            ETag      = $result.ETag
+        })
+    }
+
+    if ($Tenant.AttributeDefinitions.Count -ne $target)
+    {
+        throw ("Tenant '{0}' created {1}/{2} attribute definitions." -f `
+            $Tenant.Key, $Tenant.AttributeDefinitions.Count, $target)
+    }
+}
+
 function New-SeedPovFilter
 {
-    param($Template)
+    param($Template, $Tenant, [int] $Ordinal)
 
     $conditions = New-Object System.Collections.ArrayList
-    if ($Template.Contains("ShapePrefix"))
+    if ($Template.Contains("UseExactShape") -and $Template.UseExactShape)
     {
-        [void] $conditions.Add(@{ field = "doc_shape"; op = "startswith"; value = $Template.ShapePrefix })
+        if ($Tenant.ShapeVersions.Count -eq 0)
+        {
+            throw "POV '$($Template.Name)' requires an owned exact Shape version."
+        }
+        $shapeVersion = $Tenant.ShapeVersions[$Ordinal % $Tenant.ShapeVersions.Count]
+        [void] $conditions.Add([ordered]@{
+            field = "doc_shape_version_id"; op = "eq"; value = $shapeVersion.Id
+        })
     }
-    if ($Template.Contains("SubjectPresent") -and $Template.SubjectPresent)
+    if ($Template.Contains("AttributeOp"))
     {
-        [void] $conditions.Add(@{ not = @{ field = "doc_subject"; op = "is_null" } })
+        $leaf = [ordered]@{
+            attribute = $Template.AttributeKey
+            op = $Template.AttributeOp
+        }
+        if ($Template.AttributeOp -in @("eq", "in"))
+        {
+            $leaf["value"] = $Template.AttributeValue
+        }
+        [void] $conditions.Add($leaf)
     }
-    return @{ and = $conditions.ToArray() }
+    return [ordered]@{ and = $conditions.ToArray() }
 }
 
 function Add-SeedPovs
@@ -352,6 +466,13 @@ function Add-SeedPovs
 
     $definition = $Tenant.Definition
     $catalog = $script:SeedPovCatalog
+    $partitionResult = Invoke-SeedTenantApi -Tenant $Tenant -Context "queue partitions" -Method GET -Route "/queue-partitions/"
+    $partitionByPath = @{}
+    foreach ($partition in @($partitionResult.Json.items)) { $partitionByPath[[string] $partition.path] = $partition.id }
+    foreach ($requiredPath in @("default", "system/errors", "sent", "received", "cc")) {
+        if (-not $partitionByPath.ContainsKey($requiredPath)) { throw "Fresh tenant is missing bootstrap partition '$requiredPath'." }
+    }
+    $rolePaths = @{ SENDER = "sent"; RECIPIENT = "received"; CC = "cc" }
     # Bootstrap already made the "Sent documents" default POV.
     $target = $definition.Povs - 1
     for ($i = 0; $i -lt $target; $i++)
@@ -365,15 +486,71 @@ function Add-SeedPovs
             description   = $template.Description
             from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
             to_datetime   = (Get-SeedIsoNow -AddMonths 12)
-            tenant_role   = $template.TenantRole
-            filter        = (New-SeedPovFilter $template)
+            partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
+            filter        = (New-SeedPovFilter -Template $template -Tenant $Tenant -Ordinal $i)
         }
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
             -Route "/povs/" -Body $body -AllowStatus @(409, 422)
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
         [void] $Tenant.Povs.Add([pscustomobject]@{
             Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
+            Filter = $body.filter
         })
+    }
+}
+
+function New-SeedShapeBody
+{
+    param($Tenant, $Template, [string] $Name, [int] $Revision = 0)
+
+    $tenantBindings = @()
+    foreach ($definition in $Tenant.AttributeDefinitions)
+    {
+        $tenantBindings += [ordered]@{
+            key    = $definition.Key
+            source = "MANUAL"
+        }
+    }
+
+    $purposeValues = @("STANDARD", "EXPRESS", "AUDIT")
+    if ($Revision -gt 0) { $purposeValues += ("REVISION_{0}" -f $Revision) }
+    $localAttributes = @(
+        [ordered]@{
+            key         = "document_no"
+            description = "Document number read from the submitted payload"
+            kind        = "STRING"
+            enum_values = $null
+            required    = $true
+            nullable    = $false
+            source      = "JSON_POINTER"
+            pointer     = $Template.AttributePointer
+        },
+        [ordered]@{
+            key         = "purpose"
+            description = "Business purpose assigned to this document"
+            kind        = "ENUM"
+            enum_values = $purposeValues
+            required    = $true
+            nullable    = $false
+            source      = "MANUAL"
+        },
+        [ordered]@{
+            key         = "comment"
+            description = "Optional human comment attached to the document"
+            kind        = "STRING"
+            enum_values = $null
+            required    = $false
+            nullable    = $true
+            source      = "MANUAL"
+        }
+    )
+
+    return [ordered]@{
+        name                      = $Name
+        description               = $Template.Description
+        schema                    = $Template.Schema
+        tenant_attribute_bindings = $tenantBindings
+        attributes                = $localAttributes
     }
 }
 
@@ -383,17 +560,44 @@ function Add-SeedShapes
 
     $definition = $Tenant.Definition
     $catalog = $script:SeedShapeCatalog
-    for ($i = 0; $i -lt $definition.Shapes; $i++)
+    $targetVersionCount = [int] $definition.Shapes
+    if ($targetVersionCount -eq 0) { return }
+
+    # Keep two revisions on up to three early lineages while treating the configured Shape volume
+    # as the service's persisted-version quota, not a distinct-lineage count.
+    $lineageCount = if ($targetVersionCount -ge 9)
+    {
+        $targetVersionCount - 6
+    }
+    else
+    {
+        [int] [Math]::Ceiling($targetVersionCount / 3.0)
+    }
+    $revisionBudget = $targetVersionCount - $lineageCount
+
+    for ($i = 0; $i -lt $lineageCount; $i++)
     {
         $template = $catalog[$i % $catalog.Count]
         $name = $template.Name
         if ($i -ge $catalog.Count) { $name = "{0} {1}" -f $template.Name, ([Math]::Floor($i / $catalog.Count) + 1) }
 
-        $body = @{ name = $name; description = $template.Description; schema = $template.Schema }
+        $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape" -Method POST `
             -Route "/shapes/" -Body $body -AllowStatus @(409, 422)
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("shape=$($result.Status)"); break }
 
+        $versions = New-Object System.Collections.ArrayList
+        $createdVersion = [pscustomobject]@{
+            Id         = $result.Json.version_id
+            StableId   = $result.Json.id
+            Version    = $result.Json.version
+            Name       = $name
+            TemplateName = $template.Name
+            Attributes = @($result.Json.attributes)
+            ETag       = $result.ETag
+        }
+        [void] $versions.Add($createdVersion)
+        [void] $Tenant.ShapeVersions.Add($createdVersion)
         $shape = [pscustomobject]@{
             # Shape item endpoints take the ROW/version id. `id` is the stable lineage id and
             # deliberately fails the ROW checksum used by @ValidObfuscatedId.
@@ -404,22 +608,46 @@ function Add-SeedShapes
             Version        = $result.Json.version
             TemplateName   = $template.Name
             ETag           = $result.ETag
+            Attributes     = @($result.Json.attributes)
+            Versions       = $versions
         }
         [void] $Tenant.Shapes.Add($shape)
 
-        # Revise the first three lineages so the version picker has something to pick.
-        if ($i -lt 3)
+        $revisionCount = 0
+        if ($i -lt 3 -and $revisionBudget -gt 0)
         {
-            $revisions = 3 - $i
-            for ($r = 0; $r -lt $revisions; $r++)
-            {
-                $revised = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape revise" -Method PUT `
-                    -Route ("/shapes/{0}" -f $shape.Id) -Body $body -AllowStatus @(409)
-                if (-not $revised.Ok) { break }
-                $shape.Id = $revised.Json.version_id
-                $shape.Version = $revised.Json.version
-            }
+            $revisionCount = [int] [Math]::Min(2, $revisionBudget)
         }
+        for ($r = 0; $r -lt $revisionCount; $r++)
+        {
+            $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name -Revision ($r + 1)
+            $revised = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape revise" -Method PUT `
+                -Route ("/shapes/{0}" -f $shape.Id) -Body $body -AllowStatus @(409, 422)
+            if (-not $revised.Ok) { throw "Shape revise failed for '$name' with status $($revised.Status)." }
+
+            $revisedVersion = [pscustomobject]@{
+                Id         = $revised.Json.version_id
+                StableId   = $revised.Json.id
+                Version    = $revised.Json.version
+                Name       = $name
+                TemplateName = $template.Name
+                Attributes = @($revised.Json.attributes)
+                ETag       = $revised.ETag
+            }
+            [void] $versions.Add($revisedVersion)
+            [void] $Tenant.ShapeVersions.Add($revisedVersion)
+            $shape.Id = $revised.Json.version_id
+            $shape.Version = $revised.Json.version
+            $shape.ETag = $revised.ETag
+            $shape.Attributes = @($revised.Json.attributes)
+            $revisionBudget--
+        }
+    }
+
+    if ($Tenant.ShapeVersions.Count -ne $targetVersionCount)
+    {
+        throw ("Tenant '{0}' created {1}/{2} persisted Shape versions." -f `
+            $Tenant.Key, $Tenant.ShapeVersions.Count, $targetVersionCount)
     }
 }
 
@@ -710,6 +938,19 @@ function Add-SeedLocalGrants
     $povs = @($Tenant.Povs)
     if ($roles.Count -eq 0 -and $povs.Count -eq 0) { return }
 
+    # The phase-8 queue probes authenticate as the bootstrap admin. Assign every custom POV to that
+    # identity so each exact Shape/attribute program is evaluated without changing its default POV.
+    foreach ($pov in $povs)
+    {
+        $adminPovGrant = Invoke-SeedTenantApi -Tenant $Tenant -Context "admin pov" -Method PUT `
+            -Route ("/identities/{0}/povs/{1}" -f $Tenant.AdminIdentityId, $pov.Id) `
+            -Body @{} -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428)
+        if (-not $adminPovGrant.Ok)
+        {
+            throw "Admin POV grant unexpectedly failed for tenant $($Tenant.Key), POV $($pov.Id)."
+        }
+    }
+
     # The bootstrap admin already has its Admin role and is not present in Tenant.Identities.
     # Keep at most 20% of the tenant's total identities role-less; integer rounding therefore
     # favours assigning a role. Shuffle deterministically so role-less fixtures are not always
@@ -835,7 +1076,7 @@ function Invoke-SeedPhaseTenantGraph
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 3/8 - per-tenant graph (aliases, roles, POVs, shapes, identities, grants, groups)"
+    Write-SeedPhase "Phase 3/8 - per-tenant graph (aliases, roles, attributes, shapes, POVs, identities, grants, groups)"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
@@ -843,16 +1084,18 @@ function Invoke-SeedPhaseTenantGraph
 
         Add-SeedAliases     -Tenant $tenant -Random $random
         Add-SeedRoles       -Tenant $tenant -Random $random
-        Add-SeedPovs        -Tenant $tenant -Random $random
+        Add-SeedTenantAttributeDefinitions -Tenant $tenant
         Add-SeedShapes      -Tenant $tenant -Random $random
+        Add-SeedPovs        -Tenant $tenant -Random $random
         Add-SeedIdentities  -Tenant $tenant -Dataset $Dataset -Random $random -Password $Password
         Add-SeedCredentials -Tenant $tenant -Dataset $Dataset -Password $Password
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
-        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} povs {3,-4} shapes {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
-            $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.Povs.Count, `
-            $tenant.Shapes.Count, $tenant.Identities.Count, $tenant.Groups.Count, $tenant.CapHits.Count)
+        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} povs {4,-4} shape-versions {5,-3} identities {6,-4} groups {7,-4} caps-hit {8}" -f `
+            $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.AttributeDefinitions.Count, `
+            $tenant.Povs.Count, $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
+            $tenant.Groups.Count, $tenant.CapHits.Count)
     }
 }
 
@@ -860,21 +1103,277 @@ function Invoke-SeedPhaseTenantGraph
 # Phase 4 - alias promotion (SQL)
 # ---------------------------------------------------------------------------------------------
 
+function Get-SeedInternalTenantId
+{
+    param([Parameter(Mandatory = $true)] $Tenant)
+
+    $canonicalAlias = $Tenant.CanonicalAlias.ToString().Replace("'", "''")
+    $output = @(Invoke-SeedSql -Sql @"
+SELECT tenant_id
+FROM de_schema.fn_alias_registry_resolve(
+    ARRAY['CA'::CHAR(2)], ARRAY['$canonicalAlias'])
+LIMIT 1;
+"@ | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+
+    $tenantId = 0
+    if ($output.Count -ne 1 -or -not [int]::TryParse($output[0], [ref] $tenantId))
+    {
+        throw "Could not resolve internal tenant id for $($Tenant.Key) through its canonical alias."
+    }
+    return $tenantId
+}
+
+function Publish-SeedDomainAlias
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenant,
+        [Parameter(Mandatory = $true)] $Alias
+    )
+
+    $tenantId = Get-SeedInternalTenantId -Tenant $Tenant
+    $domain = $Alias.Value.ToString().Replace("'", "''")
+    # Seed-only: the migration owner reads the already persisted HMAC tag and passes that exact
+    # tag to the production verifier. The raw TXT value is neither reconstructed nor required.
+    $sql = @"
+BEGIN;
+SELECT set_config('app.tenant_context', '$tenantId', TRUE);
+SELECT COUNT(*)
+FROM de_schema.fn_alias_domain_verify_publish(
+    $tenantId,
+    (SELECT stable_id FROM de_schema.alias
+      WHERE tenant_id = $tenantId AND type = 'DM' AND normalized = '$domain'
+        AND status = 'RQ' AND is_latest),
+    ARRAY[(SELECT challenge.challenge_hash
+           FROM de_schema.alias_domain_challenge challenge
+           JOIN de_schema.alias requested ON requested.version_id = challenge.alias_version_id
+           WHERE requested.tenant_id = $tenantId AND requested.type = 'DM'
+             AND requested.normalized = '$domain' AND requested.status = 'RQ'
+             AND requested.is_latest)]::BYTEA[],
+    (SELECT created_by FROM de_schema.alias
+      WHERE tenant_id = $tenantId AND type = 'DM' AND normalized = '$domain'
+        AND status = 'RQ' AND is_latest)
+);
+DO `$seed`$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM de_schema.alias published
+        JOIN de_schema.alias_domain_challenge challenge
+          ON challenge.alias_stable_id = published.stable_id
+        JOIN de_schema.alias_registry registry
+          ON registry.alias_id = published.stable_id
+        WHERE published.tenant_id = $tenantId AND published.type = 'DM'
+          AND published.normalized = '$domain' AND published.status = 'PB'
+          AND published.is_latest
+          AND registry.type = 'DM' AND registry.normalized = '$domain'
+          AND registry.status = 'EN' AND registry.tenant_id = $tenantId
+          AND challenge.verified_at = published.published_at
+          AND (SELECT ARRAY_AGG(BTRIM(history.status) ORDER BY history.version)
+               FROM de_schema.alias history
+               WHERE history.stable_id = published.stable_id) = ARRAY['RQ', 'VR', 'PB']
+    ) THEN
+        RAISE EXCEPTION 'seed DOMAIN publication close-loop assertion failed';
+    END IF;
+END
+`$seed`$;
+WITH published AS (
+    SELECT * FROM de_schema.alias
+    WHERE tenant_id = $tenantId AND type = 'DM' AND normalized = '$domain'
+      AND status = 'PB' AND is_latest
+)
+SELECT CONCAT_WS('|', 'PUBLISHED', published.stable_id,
+    TO_CHAR(challenge.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+FROM published
+JOIN de_schema.alias_domain_challenge challenge
+  ON challenge.alias_stable_id = published.stable_id
+JOIN de_schema.alias_registry registry
+  ON registry.alias_id = published.stable_id
+WHERE registry.type = 'DM' AND registry.normalized = '$domain'
+  AND registry.status = 'EN' AND registry.tenant_id = $tenantId
+  AND challenge.verified_at = published.published_at
+  AND (SELECT ARRAY_AGG(BTRIM(history.status) ORDER BY history.version)
+       FROM de_schema.alias history
+       WHERE history.stable_id = published.stable_id) = ARRAY['RQ', 'VR', 'PB'];
+COMMIT;
+"@
+    $output = @(Invoke-SeedSql -Sql $sql | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+    $proof = @($output | Where-Object { $_ -like "PUBLISHED|*" })
+    if ($proof.Count -ne 1)
+    {
+        throw "Seed-only DOMAIN publication did not close-loop the stored-tag transition for $($Alias.Value)."
+    }
+    $parts = $proof[0].Split('|')
+    $Alias.State = "PUBLISHED"
+    $Alias.ChallengeExpiresAt = $parts[2]
+    [void] $Tenant.PublishedAddresses.Add(("domain:{0}" -f $Alias.Value))
+}
+
+function Expire-SeedDomainAlias
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenant,
+        [Parameter(Mandatory = $true)] $Alias
+    )
+
+    $tenantId = Get-SeedInternalTenantId -Tenant $Tenant
+    $domain = $Alias.Value.ToString().Replace("'", "''")
+    # Seed-only fixture maintenance. Both FORCE RLS settings are restored in the same
+    # transaction; any failed assertion rolls back the timestamp updates and ALTERs together.
+    $sql = @"
+BEGIN;
+SELECT set_config('app.tenant_context', '$tenantId', TRUE);
+ALTER TABLE de_schema.alias NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE de_schema.alias_domain_challenge NO FORCE ROW LEVEL SECURITY;
+WITH clock AS MATERIALIZED (
+    SELECT NOW() - INTERVAL '2 hours' AS created_at,
+           NOW() - INTERVAL '1 hour' AS expires_at
+), target AS MATERIALIZED (
+    SELECT version_id, stable_id
+    FROM de_schema.alias
+    WHERE tenant_id = $tenantId AND type = 'DM' AND normalized = '$domain'
+      AND status = 'RQ' AND is_latest
+), updated_alias AS (
+    UPDATE de_schema.alias alias_version
+    SET created_at = clock.created_at,
+        requested_at = clock.created_at,
+        verification_expires_at = clock.expires_at
+    FROM target, clock
+    WHERE alias_version.version_id = target.version_id
+    RETURNING alias_version.version_id
+), updated_challenge AS (
+    UPDATE de_schema.alias_domain_challenge challenge
+    SET created_at = clock.created_at,
+        expires_at = clock.expires_at
+    FROM target, clock
+    WHERE challenge.alias_version_id = target.version_id
+    RETURNING challenge.alias_version_id
+)
+SELECT CONCAT_WS('|', 'BACKDATED',
+    (SELECT COUNT(*) FROM updated_alias),
+    (SELECT COUNT(*) FROM updated_challenge));
+ALTER TABLE de_schema.alias_domain_challenge FORCE ROW LEVEL SECURITY;
+ALTER TABLE de_schema.alias FORCE ROW LEVEL SECURITY;
+DO `$seed`$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM de_schema.alias alias_version
+        JOIN de_schema.alias_domain_challenge challenge
+          ON challenge.alias_version_id = alias_version.version_id
+        WHERE alias_version.tenant_id = $tenantId AND alias_version.type = 'DM'
+          AND alias_version.normalized = '$domain' AND alias_version.status = 'RQ'
+          AND alias_version.is_latest
+          AND alias_version.created_at = alias_version.requested_at
+          AND alias_version.created_at = challenge.created_at
+          AND alias_version.verification_expires_at = challenge.expires_at
+          AND challenge.created_at < challenge.expires_at
+          AND challenge.expires_at <= NOW()
+          AND (SELECT relforcerowsecurity FROM pg_class
+               WHERE oid = 'de_schema.alias'::REGCLASS)
+          AND (SELECT relforcerowsecurity FROM pg_class
+               WHERE oid = 'de_schema.alias_domain_challenge'::REGCLASS)
+    ) THEN
+        RAISE EXCEPTION 'seed DOMAIN expiry/FORCE-RLS close-loop assertion failed';
+    END IF;
+END
+`$seed`$;
+SELECT CONCAT_WS('|', 'EXPIRED', alias_version.stable_id,
+    TO_CHAR(challenge.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+FROM de_schema.alias alias_version
+JOIN de_schema.alias_domain_challenge challenge
+  ON challenge.alias_version_id = alias_version.version_id
+WHERE alias_version.tenant_id = $tenantId AND alias_version.type = 'DM'
+  AND alias_version.normalized = '$domain' AND alias_version.status = 'RQ'
+  AND alias_version.is_latest
+  AND alias_version.created_at = alias_version.requested_at
+  AND alias_version.created_at = challenge.created_at
+  AND alias_version.verification_expires_at = challenge.expires_at
+  AND challenge.created_at < challenge.expires_at
+  AND challenge.expires_at <= NOW()
+  AND (SELECT relforcerowsecurity FROM pg_class
+       WHERE oid = 'de_schema.alias'::REGCLASS)
+  AND (SELECT relforcerowsecurity FROM pg_class
+       WHERE oid = 'de_schema.alias_domain_challenge'::REGCLASS);
+COMMIT;
+"@
+    $output = @(Invoke-SeedSql -Sql $sql | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+    if ($output -notcontains "BACKDATED|1|1")
+    {
+        throw "Expired DOMAIN fixture did not update exactly one anchored alias/challenge pair for $($Alias.Value)."
+    }
+    $proof = @($output | Where-Object { $_ -like "EXPIRED|*" })
+    if ($proof.Count -ne 1)
+    {
+        throw "Expired DOMAIN fixture did not prove shared database-time expiry and restored FORCE RLS for $($Alias.Value)."
+    }
+    $Alias.State = "EXPIRED"
+    $Alias.ChallengeExpiresAt = $proof[0].Split('|')[2]
+}
+
+function Get-SeedDomainClaimCounts
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenant,
+        [Parameter(Mandatory = $true)] [string] $Domain
+    )
+    $tenantId = Get-SeedInternalTenantId -Tenant $Tenant
+    $normalized = $Domain.Replace("'", "''")
+    $output = @(Invoke-SeedSql -Sql @"
+SELECT CONCAT_WS('|',
+    (SELECT COUNT(*) FROM de_schema.alias
+     WHERE tenant_id = $tenantId AND type = 'DM' AND normalized = '$normalized'),
+    (SELECT COUNT(*) FROM de_schema.alias_domain_challenge
+     WHERE tenant_id = $tenantId AND target_domain = '$normalized'));
+"@ | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+    if ($output.Count -ne 1) { throw "Could not count claimed-domain rows for tenant $($Tenant.Key)." }
+    return $output[0]
+}
+
+function Assert-SeedClaimedDomainRejected
+{
+    param(
+        [Parameter(Mandatory = $true)] $Claimant,
+        [Parameter(Mandatory = $true)] [string] $Domain
+    )
+    $before = Get-SeedDomainClaimCounts -Tenant $Claimant -Domain $Domain
+    $result = Invoke-SeedTenantApi -Tenant $Claimant -Context "claimed DOMAIN proof" -Method POST `
+        -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $Domain } -AllowStatus @(409)
+    $expectedDetail = "This alias is already verified for a tenant. If you believe it was verified incorrectly, contact support."
+    $problemCode = $null
+    if ($null -ne $result.Json -and $result.Json.PSObject.Properties["properties"] -and
+        $null -ne $result.Json.properties -and $result.Json.properties.PSObject.Properties["code"])
+    {
+        $problemCode = $result.Json.properties.code
+    }
+    if ($result.Ok -or $result.Status -ne 409 -or $null -eq $result.Json -or
+        $problemCode -ne "ALIAS_ALREADY_CLAIMED" -or $result.Json.detail -ne $expectedDetail)
+    {
+        throw "Cross-tenant claimed DOMAIN POST did not return exact 409 ALIAS_ALREADY_CLAIMED support guidance."
+    }
+    $after = Get-SeedDomainClaimCounts -Tenant $Claimant -Domain $Domain
+    if ($after -ne $before)
+    {
+        throw "Cross-tenant claimed DOMAIN POST created an alias or challenge row ($before -> $after)."
+    }
+    Write-SeedStep ("claimed domain {0} rejected for {1} with exact 409 and no row" -f $Domain, $Claimant.Key)
+}
+
 <#
 .SYNOPSIS
 Walks verifiable aliases to PUBLISHED, leaving a deliberate spread of lifecycle states behind.
 
 .DESCRIPTION
-AliasCommandMapper lands EMAIL and VAT_ID aliases in REQUESTED; nothing in the public API
-promotes them. fn_alias_transition is the production writer, so the seed drives it directly.
-This must happen before documents are sent, because email:/vat_id: addressing only resolves
-against published aliases.
+AliasCommandMapper lands EMAIL, VAT_ID, and DOMAIN aliases in REQUESTED. EMAIL/VAT_ID retain
+their existing transition fixture path. Selected DOMAIN rows use a seed-only migration-owner
+path that reads the stored challenge tag and calls the production verifier; no raw DNS value is
+reconstructed. A separate migration-owner transaction creates the deliberate expired DOMAIN.
+This must happen before documents are sent because only published aliases resolve.
 #>
 function Invoke-SeedPhaseAliasPromotion
 {
     param([Parameter(Mandatory = $true)] $Tenants)
 
-    Write-SeedPhase "Phase 4/8 - promoting verifiable aliases through fn_alias_transition"
+    Write-SeedPhase "Phase 4/8 - promoting aliases and anchoring DOMAIN lifecycle fixtures"
 
     $promoted = 0
     $index = 0
@@ -935,12 +1434,120 @@ SELECT 1 FROM de_schema.fn_alias_transition(
             }
         }
     }
-    Write-SeedStep "published $promoted verifiable aliases; the rest are parked in REQUESTED / IN_PROGRESS / REJECTED"
+
+    $publishedDomain = $null
+    foreach ($key in $Tenants.Keys)
+    {
+        $tenant = $Tenants[$key]
+        foreach ($alias in @($tenant.Aliases | Where-Object { $_.Type -eq "DOMAIN" }))
+        {
+            if ($alias.TargetState -eq "PUBLISHED")
+            {
+                Publish-SeedDomainAlias -Tenant $tenant -Alias $alias
+                $publishedDomain = [pscustomobject]@{ Tenant = $tenant; Alias = $alias }
+                $promoted++
+            }
+            elseif ($alias.TargetState -eq "EXPIRED")
+            {
+                Expire-SeedDomainAlias -Tenant $tenant -Alias $alias
+            }
+        }
+    }
+    if ($null -eq $publishedDomain) { throw "Dataset did not produce a published DOMAIN fixture." }
+    $claimant = @($Tenants.Values | Where-Object { $_.TenantId -ne $publishedDomain.Tenant.TenantId })[0]
+    Assert-SeedClaimedDomainRejected -Claimant $claimant -Domain $publishedDomain.Alias.Value
+
+    Write-SeedStep "published $promoted verifiable aliases; retained requested, expired, in-progress, and rejected UI states"
 }
 
 # ---------------------------------------------------------------------------------------------
 # Phase 5 - cross-tenant
 # ---------------------------------------------------------------------------------------------
+
+function Add-SeedShapeShares
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenants,
+        [Parameter(Mandatory = $true)] $Dataset
+    )
+
+    $records = New-Object System.Collections.ArrayList
+    foreach ($fixture in $Dataset.ShapeShares)
+    {
+        if (-not $Tenants.Contains($fixture.Owner) -or -not $Tenants.Contains($fixture.Grantee))
+        {
+            throw "Shape-share fixture references a missing tenant: $($fixture.Owner) -> $($fixture.Grantee)."
+        }
+        $owner = $Tenants[$fixture.Owner]
+        $grantee = $Tenants[$fixture.Grantee]
+        if ($owner.ShapeVersions.Count -eq 0)
+        {
+            throw "Shape-share owner '$($fixture.Owner)' has no exact Shape versions."
+        }
+
+        $ordinal = [int] $fixture.VersionOrdinal
+        if ($ordinal -lt 0) { $ordinal = $owner.ShapeVersions.Count - 1 }
+        if ($ordinal -lt 0 -or $ordinal -ge $owner.ShapeVersions.Count)
+        {
+            throw ("Shape-share ordinal {0} is outside owner '{1}' version inventory {2}." -f `
+                $fixture.VersionOrdinal, $fixture.Owner, $owner.ShapeVersions.Count)
+        }
+        $shapeVersion = $owner.ShapeVersions[$ordinal]
+        $route = "/shapes/{0}/shares/{1}" -f $shapeVersion.Id, $grantee.TenantId
+        $created = Invoke-SeedTenantApi -Tenant $owner -Context "shape share" -Method PUT `
+            -Route $route -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 428)
+
+        $expectsConflict = $fixture.Contains("ExpectedConflict") -and [bool] $fixture.ExpectedConflict
+        if ($expectsConflict)
+        {
+            if ($created.Ok -or $created.Status -ne 409)
+            {
+                throw ("Self Shape-share fixture expected 409 but received {0}." -f $created.Status)
+            }
+            [void] $records.Add([pscustomobject]@{
+                Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+                OwnerKey = $owner.Key; GranteeKey = $grantee.Key
+                ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
+                ShapeVersion = $shapeVersion.Version; Status = "REJECTED_SELF_SHARE"
+                ExpectedConflict = $true; ETag = $null
+            })
+            continue
+        }
+        if (-not $created.Ok)
+        {
+            throw ("Shape share {0} -> {1} for {2} failed with status {3}." -f `
+                $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $created.Status)
+        }
+
+        $current = $created
+        $status = "ENABLED"
+        if ($fixture.Status -eq "DISABLED")
+        {
+            $current = Invoke-SeedTenantApi -Tenant $owner -Context "shape share disable" `
+                -Method PATCH -Route ("{0}/status" -f $route) -Body @{ status = "DISABLED" } `
+                -Header @{ "If-Match" = $created.ETag } -AllowStatus @(409, 412, 422, 428)
+            if (-not $current.Ok)
+            {
+                throw ("Shape share disable {0} -> {1} for {2} failed with status {3}." -f `
+                    $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $current.Status)
+            }
+            $status = "DISABLED"
+        }
+
+        $record = [pscustomobject]@{
+            Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+            OwnerKey = $owner.Key; GranteeKey = $grantee.Key
+            ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
+            ShapeVersion = $shapeVersion.Version; Status = $status
+            ExpectedConflict = $false; ETag = $current.ETag
+        }
+        [void] $owner.ShapeShares.Add($record)
+        [void] $records.Add($record)
+        Write-SeedStep ("shape {0} v{1} {2} -> {3} ({4})" -f `
+            $shapeVersion.Name, $shapeVersion.Version, $fixture.Owner, $fixture.Grantee, $status)
+    }
+    return $records
+}
 
 function Invoke-SeedPhaseCrossTenant
 {
@@ -950,9 +1557,14 @@ function Invoke-SeedPhaseCrossTenant
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 5/8 - cross-tenant shares, foreign grants and party groups"
+    Write-SeedPhase "Phase 5/8 - exact Shape shares, identity shares, foreign grants and party groups"
     $random = New-SeedRandom ($Seed + 977)
     $records = New-Object System.Collections.ArrayList
+
+    foreach ($record in @(Add-SeedShapeShares -Tenants $Tenants -Dataset $Dataset))
+    {
+        [void] $records.Add($record)
+    }
 
     foreach ($share in $Dataset.Shares)
     {
@@ -1029,6 +1641,7 @@ function Invoke-SeedPhaseCrossTenant
             -Route "/identity-share-discovery" -AllowStatus @(403, 404) | Out-Null
 
         [void] $records.Add([pscustomobject]@{
+            Kind = "IDENTITY"
             Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
             Identity = $subjectName; Role = $grantedRole; Pov = $grantedPov
             OwnerStatus = $share.OwnerStatus
@@ -1090,7 +1703,7 @@ function New-SeedDocumentPayload
             $imponibile = [Math]::Round($Random.NextDouble() * 9000 + 100, 2)
             $iva = [Math]::Round($imponibile * 0.22, 2)
             return @{
-                numero = ("FT/{0}/{1:0000}" -f (Get-Date).Year, $Ordinal)
+                numero = ("FT-{0}-{1:0000}" -f (Get-Date).Year, $Ordinal)
                 data = (Get-Date).ToString("yyyy-MM-dd")
                 imponibile = $imponibile
                 iva = $iva
@@ -1111,7 +1724,7 @@ function New-SeedDocumentPayload
                 })
             }
             return @{
-                numero_ordine = ("ODA/{0:00000}" -f $Ordinal)
+                numero_ordine = ("ODA-{0:00000}" -f $Ordinal)
                 data = (Get-Date).ToString("yyyy-MM-dd")
                 consegna = (Get-Date).AddDays($Random.Next(3, 45)).ToString("yyyy-MM-dd")
                 righe = $lines.ToArray()
@@ -1119,7 +1732,7 @@ function New-SeedDocumentPayload
         }
         "Documento di Trasporto" {
             return @{
-                numero_ddt = ("DDT/{0:00000}" -f $Ordinal)
+                numero_ddt = ("DDT-{0:00000}" -f $Ordinal)
                 data = (Get-Date).ToString("yyyy-MM-dd")
                 vettore = "Cormorano Trasporti S.r.l."
                 colli = $Random.Next(1, 40)
@@ -1159,7 +1772,7 @@ function New-SeedDocumentPayload
         }
         "Notifica Legale" {
             return @{
-                protocollo = ("PROT/{0}/{1:00000}" -f (Get-Date).Year, $Ordinal)
+                protocollo = ("PROT-{0}-{1:00000}" -f (Get-Date).Year, $Ordinal)
                 oggetto = "Diffida ad adempiere"
                 corpo = ("Con la presente si comunica quanto segue. " * $Random.Next(1, 12))
             }
@@ -1167,12 +1780,51 @@ function New-SeedDocumentPayload
         default {
             $stato = @("ACCETTATO", "PARZIALE", "RIFIUTATO")[$Random.Next(0, 3)]
             return @{
-                ordine_riferimento = ("ODA/{0:00000}" -f $Ordinal)
+                ordine_riferimento = ("ODA-{0:00000}" -f $Ordinal)
                 stato = $stato
                 data_consegna = (Get-Date).AddDays($Random.Next(1, 30)).ToString("yyyy-MM-dd")
             }
         }
     }
+}
+
+function New-SeedDocumentAttributes
+{
+    param(
+        [Parameter(Mandatory = $true)] $ShapeVersion,
+        [Parameter(Mandatory = $true)] [int] $Ordinal
+    )
+
+    $snapshotKeys = @{}
+    foreach ($definition in @($ShapeVersion.Attributes))
+    {
+        $snapshotKeys[[string] $definition.key] = $definition
+    }
+    if (-not $snapshotKeys.ContainsKey("purpose") -or
+        -not $snapshotKeys.ContainsKey("document_no"))
+    {
+        throw "Exact Shape version '$($ShapeVersion.Id)' lacks the required seed attribute snapshot."
+    }
+
+    # Keys are inserted in frozen ASCII order. `document_no` is deliberately absent: its value is
+    # inferred from the payload through the exact version's JSON pointer.
+    $attributes = [ordered]@{}
+    if ($snapshotKeys.ContainsKey("channel"))
+    {
+        if ($Ordinal % 3 -eq 0) { $attributes["channel"] = $null }
+        elseif ($Ordinal % 3 -eq 1) { $attributes["channel"] = "API" }
+    }
+    if ($snapshotKeys.ContainsKey("comment"))
+    {
+        if ($Ordinal % 4 -eq 0) { $attributes["comment"] = $null }
+        elseif ($Ordinal % 4 -eq 1) { $attributes["comment"] = "Seed note $Ordinal" }
+    }
+    $attributes["purpose"] = @("STANDARD", "EXPRESS", "AUDIT")[$Ordinal % 3]
+    if ($snapshotKeys.ContainsKey("region") -and $Ordinal % 2 -eq 0)
+    {
+        $attributes["region"] = $(if ($Ordinal % 4 -eq 0) { "EU" } else { "NON_EU" })
+    }
+    return $attributes
 }
 
 function Invoke-SeedDocumentChunk
@@ -1183,16 +1835,16 @@ function Invoke-SeedDocumentChunk
         [Parameter(Mandatory = $true)] $Dataset,
         [Parameter(Mandatory = $true)] [int] $Seed,
         [Parameter(Mandatory = $true)] [int] $StartOrdinal,
-        [Parameter(Mandatory = $true)] [int] $Count
+        [Parameter(Mandatory = $true)] [int] $Count,
+        [string] $Password
     )
 
     Add-Type -AssemblyName System.Net.Http
     $random = New-SeedRandom ($Seed + 4231 + $Tenant.Key.GetHashCode() + ($StartOrdinal * 7919))
-    $subjects = @(
-        "Fattura mese corrente", "Ordine urgente", "Spedizione confermata",
-        "Documenti doganali allegati", "Sollecito pagamento", "Conferma consegna",
-        "Rilascio lotto", "Comunicazione di servizio", $null
-    )
+    if ($Tenant.ShapeVersions.Count -eq 0 -and $Count -gt 0)
+    {
+        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an owned exact Shape version."
+    }
     $recipientPool = New-Object System.Collections.ArrayList
     $weights = $Dataset.TrafficWeights[$Tenant.Key]
     foreach ($otherKey in $weights.Keys)
@@ -1222,8 +1874,9 @@ function Invoke-SeedDocumentChunk
         for ($i = 0; $i -lt $Count; $i++)
         {
             $ordinal = $StartOrdinal + $i + 1
-            $shape = $Tenant.Shapes[$random.Next(0, $Tenant.Shapes.Count)]
-            $shapeRef = "{0}:{1}" -f $shape.NormalizedName, $shape.Version
+            # Cycle across the retained exact-version inventory so old immutable snapshots are
+            # exercised deterministically instead of always sending with the current lineage head.
+            $shapeVersion = $Tenant.ShapeVersions[($ordinal - 1) % $Tenant.ShapeVersions.Count]
 
         $recipientCount = 1
         $roll = $random.Next(0, 100)
@@ -1256,18 +1909,19 @@ function Invoke-SeedDocumentChunk
             }
         }
 
-        $body = @{
+        $data = New-SeedDocumentPayload -TemplateName $shapeVersion.TemplateName `
+            -Random $random -Ordinal $ordinal
+        $body = [ordered]@{
             recipients         = $recipients.ToArray()
             cc                 = $cc.ToArray()
-            shape              = $shapeRef
-            data               = (New-SeedDocumentPayload -TemplateName $shape.TemplateName -Random $random -Ordinal $ordinal)
+            shape_version_id   = $shapeVersion.Id
+            attributes         = (New-SeedDocumentAttributes -ShapeVersion $shapeVersion -Ordinal $ordinal)
+            data               = $data
             # Volume fixtures must persist. Strict guarantees intentionally reject unresolved
             # party lines and create no UI-visible row; those failure contracts belong in API
             # tests, while BEST_EFFORT preserves the resolved/unresolved line detail on a document.
             delivery_guarantee = "BEST_EFFORT"
         }
-        $subject = $subjects[$random.Next(0, $subjects.Count)]
-        if ($subject) { $body["subject"] = $subject }
 
             $md5 = [Security.Cryptography.MD5]::Create()
             try
@@ -1279,6 +1933,29 @@ function Invoke-SeedDocumentChunk
             finally { $md5.Dispose() }
             $result = Invoke-SeedDocumentHttp -Client $client -Tenant $Tenant -Body $body `
                 -IdempotencyKey $idempotencyKey
+            if (-not $result.Ok -and $result.Status -eq 401 -and
+                $result.ErrorCode -eq "AUTH_TOKEN_EXPIRED")
+            {
+                if ([string]::IsNullOrWhiteSpace($Password))
+                {
+                    throw "document send [$($Tenant.Key)] cannot refresh an expired access token without its in-memory login"
+                }
+                $Tenant.AccessToken = Get-SeedAccessToken -Email $Tenant.Email -Password $Password
+                Write-SeedWarn "access token expired for $($Tenant.Key); reauthenticated and replaying the document once"
+                $result = Invoke-SeedDocumentHttp -Client $client -Tenant $Tenant -Body $body `
+                    -IdempotencyKey $idempotencyKey
+            }
+            if (-not $result.Ok)
+            {
+                $script:SeedStats.Failures++
+                $code = $(if ([string]::IsNullOrWhiteSpace([string] $result.ErrorCode)) {
+                    "unknown"
+                } else { [string] $result.ErrorCode })
+                $detail = $(if ([string]::IsNullOrWhiteSpace([string] $result.ErrorBody)) {
+                    ""
+                } else { ": $([string] $result.ErrorBody)" })
+                throw "document send [$($Tenant.Key)] failed with status $($result.Status) and code '$code'$detail"
+            }
             if ($result.Ok) { $sent++ }
         }
     }
@@ -1336,7 +2013,7 @@ function Invoke-SeedPhaseDocuments
             $activeTenantKey = $spec.Tenant.Key
         }
         $result = Invoke-SeedDocumentChunk -Tenant $spec.Tenant -Tenants $Tenants -Dataset $Dataset `
-            -Seed $Seed -StartOrdinal $spec.Start -Count $spec.Count
+            -Seed $Seed -StartOrdinal $spec.Start -Count $spec.Count -Password $Password
         $sentByTenant[$result.Key] += $result.Sent
     }
 
@@ -1349,6 +2026,13 @@ function Invoke-SeedPhaseDocuments
         $sentTotal += $sent
         Write-SeedStep ("{0,-10} sent {1}/{2}" -f $key, $sent, $target)
     }
+    $expectedTotal = [int] (($Tenants.Keys | ForEach-Object {
+        [int] $Tenants[$_].Definition.Sends
+    } | Measure-Object -Sum).Sum)
+    if ($sentTotal -ne $expectedTotal)
+    {
+        throw "Document phase persisted $sentTotal/$expectedTotal configured documents."
+    }
     Write-SeedStep "total documents sent: $sentTotal"
     return $sentTotal
 }
@@ -1359,16 +2043,44 @@ function Invoke-SeedPhaseDocuments
 
 <#
 .SYNOPSIS
-Spreads document and trace timestamps across the trailing 90 days.
+Waits until the router has delivered every sent document.
+
+.DESCRIPTION
+A Send returns before its document is visible. Backdating and the read probes need all deliveries.
+#>
+function Wait-SeedRouting
+{
+    param([int] $TimeoutSeconds = 120)
+
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true)
+    {
+        # FORCE RLS hides these rows from the migration user. The routing owner may read them.
+        $waiting = [int] ((Invoke-SeedSql -Sql @"
+SET ROLE routing_owner;
+SELECT COUNT(*) FROM de_schema.outbox_document;
+"@) -join "").Trim()
+        if ($waiting -eq 0) { break }
+        if ([DateTimeOffset]::UtcNow -ge $deadline)
+        {
+            throw ("{0} documents are still not routed after {1} seconds. Check that app.runtime.role is " +
+                "API_WORKER, or that a WORKER process is running." -f $waiting, $TimeoutSeconds)
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-SeedStep "all sent documents are routed"
+}
+
+<#
+.SYNOPSIS
+Spreads deliveries and their documents across the trailing 90 days.
 
 .DESCRIPTION
 Without this every row lands inside the same minute, every date-ranged POV returns an identical
 set, and the whole filter UI looks broken while being perfectly correct.
 
-Timestamps are assigned monotonically in id order. Queue reads page on (created_at, id), so a
-random spread would put the cursor out of step with the ordering and silently skip rows. This
-also has to run BEFORE the read phase, or the cursors it advances would point into the old
-timeline.
+Queue reads need delivered_at to rise with seq, so times are assigned in seq order. A document is
+created one second before its first delivery. This runs after routing and before the read phase.
 #>
 function Invoke-SeedPhaseBackdate
 {
@@ -1376,34 +2088,52 @@ function Invoke-SeedPhaseBackdate
 
     Write-SeedPhase "Phase 7/8 - backdating documents across the last $Days days"
 
-    # These are local fixture-maintenance updates, not product writes. The migration owner is
-    # normally subject to FORCE RLS; relax FORCE only inside one transaction, restore it before
-    # commit, and let any error roll the entire operation (including the ALTERs) back.
+    # These are local fixture-maintenance updates, not product writes. FORCE RLS and the append-only
+    # trigger are relaxed inside one transaction and restored before commit. An error rolls back all of it.
     $sql = @"
 BEGIN;
 ALTER TABLE de_schema.document NO FORCE ROW LEVEL SECURITY;
 ALTER TABLE de_schema.trace NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE de_schema.trace DISABLE TRIGGER trace_immutable;
 WITH ordered AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER () AS total
-    FROM de_schema.document
+    SELECT partition_sid, seq, DENSE_RANK() OVER (ORDER BY seq) AS position
+    FROM de_schema.trace
+), bounds AS (
+    SELECT MAX(position) AS total FROM ordered
 )
-UPDATE de_schema.document d
-SET created_at = NOW()
-    - INTERVAL '$Days days'
-    + ((o.rn::FLOAT8 / GREATEST(o.total, 1)::FLOAT8) * INTERVAL '$Days days')
-FROM ordered o
-WHERE o.id = d.id;
 UPDATE de_schema.trace t
-SET created_at = d.created_at
-FROM de_schema.document d
-WHERE d.id = t.doc_id;
-SELECT COUNT(*) FROM de_schema.document;
+SET delivered_at = NOW() - INTERVAL '$Days days'
+    + ((o.position::FLOAT8 / b.total::FLOAT8) * INTERVAL '$Days days')
+FROM ordered o, bounds b
+WHERE o.partition_sid = t.partition_sid AND o.seq = t.seq;
+UPDATE de_schema.document d
+SET created_at = first.delivered_at - INTERVAL '1 second'
+FROM (SELECT doc_id, MIN(delivered_at) AS delivered_at FROM de_schema.trace GROUP BY doc_id) first
+WHERE first.doc_id = d.id;
+DO `$seed`$
+BEGIN
+    IF EXISTS (
+        SELECT FROM (
+            SELECT delivered_at, LAG(delivered_at) OVER (PARTITION BY partition_sid ORDER BY seq) AS previous
+            FROM de_schema.trace
+        ) deliveries WHERE delivered_at < previous
+    ) THEN
+        RAISE EXCEPTION 'seed backdating broke the delivery order';
+    END IF;
+END
+`$seed`$;
+SELECT CONCAT_WS('|', 'BACKDATED', (SELECT COUNT(*) FROM de_schema.document),
+    (SELECT COUNT(*) FROM de_schema.trace));
+ALTER TABLE de_schema.trace ENABLE TRIGGER trace_immutable;
 ALTER TABLE de_schema.trace FORCE ROW LEVEL SECURITY;
 ALTER TABLE de_schema.document FORCE ROW LEVEL SECURITY;
 COMMIT;
 "@
-    $count = (Invoke-SeedSql -Sql $sql) -join ""
-    Write-SeedStep "backdated $($count.Trim()) documents and their traces"
+    $proof = @(Invoke-SeedSql -Sql $sql | ForEach-Object { $_.ToString().Trim() } |
+        Where-Object { $_ -like "BACKDATED|*" })
+    if ($proof.Count -ne 1) { throw "Backdating returned no row counts." }
+    $parts = $proof[0].Split('|')
+    Write-SeedStep "backdated $($parts[1]) documents and $($parts[2]) deliveries"
 }
 
 <#
@@ -1437,6 +2167,17 @@ function Invoke-SeedPhaseReads
         }
 
         $tenant.AccessToken = Get-SeedAccessToken -Email $tenant.Email -Password $Password
+        foreach ($pov in @($tenant.Povs))
+        {
+            $povId = [Uri]::EscapeDataString([string] $pov.Id)
+            $probe = Invoke-SeedTenantApi -Tenant $tenant -Context "seeded pov queue probe" `
+                -Method GET -Route ("/documents/?pov={0}&advance_cursor=false&direction=FORWARD" -f $povId)
+            if ($null -eq $probe.Json -or -not $probe.Json.PSObject.Properties["pov_id"] -or
+                [string] $probe.Json.pov_id -ne [string] $pov.Id)
+            {
+                throw "Queue probe for tenant '$key' did not preserve POV id '$($pov.Id)'."
+            }
+        }
         # The high-volume tenants exercise different amounts of genuine cursor movement. Other
         # readable tenants only peek, while the every-third set above remains completely untouched.
         # There is no client cursor query parameter on this endpoint.
@@ -1451,7 +2192,7 @@ function Invoke-SeedPhaseReads
         for ($page = 0; $page -lt $pageLimit; $page++)
         {
             $result = Invoke-SeedTenantApi -Tenant $tenant -Context "document read" -Method GET `
-                -Route ("/documents/?advance_cursor={0}" -f $advance)
+                -Route ("/documents/?advance_cursor={0}&direction=FORWARD" -f $advance)
             $pages++
 
             $payload = $result.Json
@@ -1497,12 +2238,47 @@ function Export-SeedManifest
                 aliases = $tenant.Aliases.Count + 1
                 roles = $tenant.Roles.Count + 2
                 povs = $tenant.Povs.Count + 1
-                shapes = $tenant.Shapes.Count
+                shapes = $tenant.ShapeVersions.Count
+                shape_lineages = $tenant.Shapes.Count
+                tenant_attribute_definitions = $tenant.AttributeDefinitions.Count
+                shape_shares = $tenant.ShapeShares.Count
                 identities = $tenant.Identities.Count + 1
                 groups = $tenant.Groups.Count
             }
             cap_refusals    = @($tenant.CapHits)
             published_addresses = @($tenant.PublishedAddresses)
+            domain_aliases = @($tenant.Aliases | Where-Object {
+                $_.Type -eq "DOMAIN"
+            } | ForEach-Object {
+                [ordered]@{
+                    id = $_.Id
+                    value = $_.Value
+                    state = $_.State
+                    record_name = $_.RecordName
+                    challenge_expires_at = $_.ChallengeExpiresAt
+                }
+            })
+            attribute_definitions = @($tenant.AttributeDefinitions | ForEach-Object {
+                [ordered]@{
+                    stable_id = $_.StableId
+                    version_id = $_.VersionId
+                    key = $_.Key
+                    description = $_.Description
+                    kind = $_.Kind
+                    enum_values = $_.EnumValues
+                    required = $_.Required
+                    nullable = $_.Nullable
+                }
+            })
+            shape_versions = @($tenant.ShapeVersions | ForEach-Object {
+                [ordered]@{
+                    id = $_.Id
+                    stable_id = $_.StableId
+                    version = $_.Version
+                    name = $_.Name
+                    template = $_.TemplateName
+                }
+            })
             credentialed_identities = @($tenant.Credentialed | ForEach-Object {
                 [ordered]@{
                     display_name = $_.DisplayName

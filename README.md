@@ -57,9 +57,17 @@ alerts, lifecycle badges and cross-tenant screens all have data behind them. No 
 the local QA document enables the guarded seed-echo delivery seam, while bootstrap still follows
 the production path.
 
+The alias graph includes deterministic DOMAIN fixtures in PUBLISHED, REQUESTED, and expired-
+challenge states. Every DOMAIN starts with the real public POST. The one-time TXT value is
+validated and discarded; it is never printed or written to the manifest. Publication is a
+seed-only migration-owner verification using the stored HMAC tag, expiry backdates the anchored
+RQ alias/challenge pair atomically while restoring FORCE RLS, and a cross-tenant duplicate POST
+must return exact `409 ALIAS_ALREADY_CLAIMED` without adding a row. The startup/`-SkipReset`
+catalog gate requires the exact V001..V071 schema and both DOMAIN functions.
+
 Every login shares one password, `UiPlayground!2026` (`-LoginPassword` to change it), and the run
-writes `build\seed\seed-manifest.json` in the service repo with every id, login and achieved
-count. `-Scale Fast` gives the same shape with a sixth of the rows; `-Seed` makes a run
+writes `build\seed\seed-manifest.json` in the service repo with every id, login, achieved count,
+and non-secret DOMAIN metadata. `-Scale Fast` gives the same shape with a sixth of the rows; `-Seed` makes a run
 reproducible. Implementation lives in `database\seed\`; the dataset rationale is in the service
 repo at `docs\UI_SEED_DATASET.md`.
 
@@ -96,3 +104,22 @@ The Postman Desktop import files are in the service repository:
 python .\development\audit-request-validation.py
 python .\development\extract-dto-fields.py
 ```
+
+## Document routing (DB 1.0.94)
+
+Each stage document sets `app.runtime.role` (`API`, `WORKER` or `API_WORKER`) and has three database
+logins: `deapis_user`, `queueworker_user` and `backfill_worker_user`. At least one process needs a
+worker role, otherwise documents are accepted but never become visible. The service file
+`.agents/operations/router.md` has the metrics, alerts and restore procedure.
+
+`application_yaml_management/test.ps1` checks and binds all three documents with the service's own code.
+Run it before every upload. Replace the example passwords first.
+
+`application/queue-smoke.ps1` runs Send, routing, reads, late claims and recovery on a disposable database,
+and checks the generated Postman collections. It does not connect to a configured stage.
+
+A release that adds database roles needs one superuser step before the next reset. `qa-db-reset.ps1` checks
+the roles first, changes nothing when one is missing, and prints the command.
+
+`application/openapi-smoke.ps1 -InputSpec <internal.json> -GeneratorJar <7.13.0.jar>` validates and
+generates Angular models offline from a cached, version-checked generator.
