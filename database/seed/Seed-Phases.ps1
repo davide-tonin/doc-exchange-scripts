@@ -1,7 +1,7 @@
 # Phase implementations for the UI volume seed.
 #
-# Ordering is not cosmetic. Within a tenant: aliases -> roles -> POVs -> shapes -> identities ->
-# credentials -> grants -> groups. Across tenants: every tenant finishes its own graph before any
+# Ordering is not cosmetic. Within a tenant: aliases -> roles -> shapes -> identities ->
+# credentials -> grants -> groups. POVs follow the documents, because a POV needs access to its type. Across tenants: every tenant finishes its own graph before any
 # cross-tenant phase runs, because shares and party groups consume foreign ids.
 #
 # Every write goes through the PUBLIC /v1 plane. EndpointCategoryResolver classifies only
@@ -154,7 +154,7 @@ Creates every tenant through the real init -> bootstrap path, with no email in t
 When the local QA seed mode is enabled, TenantInitService returns the init token in the 202 body
 instead of mailing it (and sends nothing to SES). Bootstrap then runs the production
 fn_tenant_bootstrap, so each tenant lands with its canonical alias, admin identity, Admin + Docs
-Contributor roles, default POV, and tenant settings exactly as a real customer's would.
+Contributor roles, queue partitions, and tenant settings exactly as a real customer's would.
 #>
 function Invoke-SeedPhaseTenants
 {
@@ -163,7 +163,7 @@ function Invoke-SeedPhaseTenants
         [Parameter(Mandatory = $true)] [string] $Password
     )
 
-    Write-SeedPhase "Phase 1/8 - bootstrapping $($Dataset.Tenants.Count) tenants (no email)"
+    Write-SeedPhase "Phase 1/9 - bootstrapping $($Dataset.Tenants.Count) tenants (no email)"
     $created = [ordered]@{}
 
     foreach ($definition in $Dataset.Tenants)
@@ -204,7 +204,9 @@ function Invoke-SeedPhaseTenants
             AdminIdentityId = $body.identity_id
             AdminRoleId     = $body.admin_role_id
             DocsRoleId      = $body.docs_role_id
-            DefaultPovId    = $body.pov_id
+            # Bootstrap creates no POV. Add-SeedPovGrants sets the admin default.
+            DefaultPovId    = $null
+            ReceivedTypes   = @{ RECIPIENT = @{}; CC = @{} }
             AccessToken     = $null
             Aliases         = New-Object System.Collections.ArrayList
             PublishedAddresses = New-Object System.Collections.ArrayList
@@ -238,7 +240,7 @@ function Invoke-SeedPhaseLogin
         [Parameter(Mandatory = $true)] [string] $Password
     )
 
-    Write-SeedPhase "Phase 2/8 - logging in every tenant admin"
+    Write-SeedPhase "Phase 2/9 - logging in every tenant admin"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
@@ -426,76 +428,6 @@ function Add-SeedTenantAttributeDefinitions
     {
         throw ("Tenant '{0}' created {1}/{2} attribute definitions." -f `
             $Tenant.Key, $Tenant.AttributeDefinitions.Count, $target)
-    }
-}
-
-function New-SeedPovFilter
-{
-    param($Template, $Tenant, [int] $Ordinal)
-
-    $conditions = New-Object System.Collections.ArrayList
-    if ($Template.Contains("UseExactShape") -and $Template.UseExactShape)
-    {
-        if ($Tenant.ShapeVersions.Count -eq 0)
-        {
-            throw "POV '$($Template.Name)' requires an owned exact Shape version."
-        }
-        $shapeVersion = $Tenant.ShapeVersions[$Ordinal % $Tenant.ShapeVersions.Count]
-        [void] $conditions.Add([ordered]@{
-            field = "doc_shape_version_id"; op = "eq"; value = $shapeVersion.Id
-        })
-    }
-    if ($Template.Contains("AttributeOp"))
-    {
-        $leaf = [ordered]@{
-            attribute = $Template.AttributeKey
-            op = $Template.AttributeOp
-        }
-        if ($Template.AttributeOp -in @("eq", "in"))
-        {
-            $leaf["value"] = $Template.AttributeValue
-        }
-        [void] $conditions.Add($leaf)
-    }
-    return [ordered]@{ and = $conditions.ToArray() }
-}
-
-function Add-SeedPovs
-{
-    param($Tenant, $Random)
-
-    $definition = $Tenant.Definition
-    $catalog = $script:SeedPovCatalog
-    $partitionResult = Invoke-SeedTenantApi -Tenant $Tenant -Context "queue partitions" -Method GET -Route "/queue-partitions/"
-    $partitionByPath = @{}
-    foreach ($partition in @($partitionResult.Json.items)) { $partitionByPath[[string] $partition.path] = $partition.id }
-    foreach ($requiredPath in @("default", "system/errors", "sent", "received", "cc")) {
-        if (-not $partitionByPath.ContainsKey($requiredPath)) { throw "Fresh tenant is missing bootstrap partition '$requiredPath'." }
-    }
-    $rolePaths = @{ SENDER = "sent"; RECIPIENT = "received"; CC = "cc" }
-    # Bootstrap already made the "Sent documents" default POV.
-    $target = $definition.Povs - 1
-    for ($i = 0; $i -lt $target; $i++)
-    {
-        $template = $catalog[$i % $catalog.Count]
-        $name = $template.Name
-        if ($i -ge $catalog.Count) { $name = "{0} {1}" -f $template.Name, ([Math]::Floor($i / $catalog.Count) + 1) }
-
-        $body = @{
-            display_name  = $name
-            description   = $template.Description
-            from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
-            to_datetime   = (Get-SeedIsoNow -AddMonths 12)
-            partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
-            filter        = (New-SeedPovFilter -Template $template -Tenant $Tenant -Ordinal $i)
-        }
-        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
-            -Route "/povs/" -Body $body -AllowStatus @(409, 422)
-        if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
-        [void] $Tenant.Povs.Add([pscustomobject]@{
-            Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
-            Filter = $body.filter
-        })
     }
 }
 
@@ -935,21 +867,7 @@ function Add-SeedLocalGrants
             Id = $Tenant.DocsRoleId; Name = "Docs Contributor"; Status = "ENABLED"
         })
     }
-    $povs = @($Tenant.Povs)
-    if ($roles.Count -eq 0 -and $povs.Count -eq 0) { return }
-
-    # The phase-8 queue probes authenticate as the bootstrap admin. Assign every custom POV to that
-    # identity so each exact Shape/attribute program is evaluated without changing its default POV.
-    foreach ($pov in $povs)
-    {
-        $adminPovGrant = Invoke-SeedTenantApi -Tenant $Tenant -Context "admin pov" -Method PUT `
-            -Route ("/identities/{0}/povs/{1}" -f $Tenant.AdminIdentityId, $pov.Id) `
-            -Body @{} -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428)
-        if (-not $adminPovGrant.Ok)
-        {
-            throw "Admin POV grant unexpectedly failed for tenant $($Tenant.Key), POV $($pov.Id)."
-        }
-    }
+    if ($roles.Count -eq 0) { return }
 
     # The bootstrap admin already has its Admin role and is not present in Tenant.Identities.
     # Keep at most 20% of the tenant's total identities role-less; integer rounding therefore
@@ -965,7 +883,7 @@ function Add-SeedLocalGrants
     }
     # The public assignment resolver deliberately rejects disabled identities. Put disabled
     # fixtures into the role-less slice first, then fill any remaining 20% from shuffled live
-    # identities. POV grants still run for every identity below.
+    # identities.
     $enabledIdentities = @($identities | Where-Object { $_.Status -eq "ENABLED" })
     $disabledIdentities = @($identities | Where-Object { $_.Status -ne "ENABLED" })
     $identities = @($enabledIdentities) + @($disabledIdentities)
@@ -991,15 +909,6 @@ function Add-SeedLocalGrants
             {
                 throw "Identity role grant unexpectedly failed for tenant $($Tenant.Key), identity $($identity.Id)."
             }
-        }
-
-        if ($povs.Count -gt 0)
-        {
-            $pov = $povs[$index % $povs.Count]
-            Invoke-SeedTenantApi -Tenant $Tenant -Context "identity pov" -Method PUT `
-                -Route ("/identities/{0}/povs/{1}" -f $identity.Id, $pov.Id) `
-                -Body @{} `
-                -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428) | Out-Null
         }
         $index++
     }
@@ -1076,7 +985,7 @@ function Invoke-SeedPhaseTenantGraph
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 3/8 - per-tenant graph (aliases, roles, attributes, shapes, POVs, identities, grants, groups)"
+    Write-SeedPhase "Phase 3/9 - per-tenant graph (aliases, roles, attributes, shapes, identities, grants, groups)"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
@@ -1086,15 +995,14 @@ function Invoke-SeedPhaseTenantGraph
         Add-SeedRoles       -Tenant $tenant -Random $random
         Add-SeedTenantAttributeDefinitions -Tenant $tenant
         Add-SeedShapes      -Tenant $tenant -Random $random
-        Add-SeedPovs        -Tenant $tenant -Random $random
         Add-SeedIdentities  -Tenant $tenant -Dataset $Dataset -Random $random -Password $Password
         Add-SeedCredentials -Tenant $tenant -Dataset $Dataset -Password $Password
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
-        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} povs {4,-4} shape-versions {5,-3} identities {6,-4} groups {7,-4} caps-hit {8}" -f `
+        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} shape-versions {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
             $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.AttributeDefinitions.Count, `
-            $tenant.Povs.Count, $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
+            $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
             $tenant.Groups.Count, $tenant.CapHits.Count)
     }
 }
@@ -1373,7 +1281,7 @@ function Invoke-SeedPhaseAliasPromotion
 {
     param([Parameter(Mandatory = $true)] $Tenants)
 
-    Write-SeedPhase "Phase 4/8 - promoting aliases and anchoring DOMAIN lifecycle fixtures"
+    Write-SeedPhase "Phase 4/9 - promoting aliases and anchoring DOMAIN lifecycle fixtures"
 
     $promoted = 0
     $index = 0
@@ -1557,7 +1465,7 @@ function Invoke-SeedPhaseCrossTenant
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 5/8 - exact Shape shares, identity shares, foreign grants and party groups"
+    Write-SeedPhase "Phase 5/9 - exact Shape shares, identity shares, foreign grants and party groups"
     $random = New-SeedRandom ($Seed + 977)
     $records = New-Object System.Collections.ArrayList
 
@@ -1597,10 +1505,10 @@ function Invoke-SeedPhaseCrossTenant
         }
 
         $grantedRole = $null
-        $grantedPov = $null
         if ($share.Grant)
         {
-            # Grantee side: its own role and POV, granted back to the shared identity.
+            # Grantee side: its own role, granted back to the shared identity. The POV
+            # follows in Invoke-SeedPhasePovs.
             $roles = @($grantee.Roles | Where-Object { $_.Status -eq "ENABLED" })
             if ($roles.Count -gt 0)
             {
@@ -1611,15 +1519,6 @@ function Invoke-SeedPhaseCrossTenant
                 if ($result.Ok) { $grantedRole = $role.Name }
             }
 
-            $povs = @($grantee.Povs)
-            if ($povs.Count -gt 0)
-            {
-                $pov = $povs[$random.Next(0, $povs.Count)]
-                $result = Invoke-SeedTenantApi -Tenant $grantee -Context "foreign pov grant" -Method PUT `
-                    -Route ("/identities/{0}/povs/{1}" -f $subjectId, $pov.Id) -Body @{} `
-                    -Header @{ "If-None-Match" = "*" } -AllowStatus @(403, 409, 412, 422, 428)
-                if ($result.Ok) { $grantedPov = $pov.Name }
-            }
         }
 
         # Status patches need the current ETag; re-read the share to get it.
@@ -1643,7 +1542,8 @@ function Invoke-SeedPhaseCrossTenant
         [void] $records.Add([pscustomobject]@{
             Kind = "IDENTITY"
             Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
-            Identity = $subjectName; Role = $grantedRole; Pov = $grantedPov
+            Identity = $subjectName; Role = $grantedRole; Pov = $null
+            IdentityId = $subjectId; GranteeKey = $grantee.Key; Grant = [bool] $share.Grant
             OwnerStatus = $share.OwnerStatus
         })
         Write-SeedStep ("{0} -> {1} ({2})" -f $share.Owner, $share.Grantee, $subjectName)
@@ -1956,7 +1856,14 @@ function Invoke-SeedDocumentChunk
                 } else { ": $([string] $result.ErrorBody)" })
                 throw "document send [$($Tenant.Key)] failed with status $($result.Status) and code '$code'$detail"
             }
-            if ($result.Ok) { $sent++ }
+            $sent++
+            foreach ($receiver in $Tenants.Values)
+            {
+                if ($recipients.Contains($receiver.CanonicalAlias)) { $role = "RECIPIENT" }
+                elseif ($cc.Contains($receiver.CanonicalAlias)) { $role = "CC" }
+                else { continue }
+                $receiver.ReceivedTypes[$role][$shapeVersion.Id] = 1 + $receiver.ReceivedTypes[$role][$shapeVersion.Id]
+            }
         }
     }
     finally
@@ -1981,7 +1888,7 @@ function Invoke-SeedPhaseDocuments
         [Parameter(Mandatory = $true)] [string] $Password
     )
 
-    Write-SeedPhase "Phase 6/8 - sending documents (persistent HTTP client)"
+    Write-SeedPhase "Phase 6/9 - sending documents (persistent HTTP client)"
     $chunkSize = 15
     $specs = New-Object System.Collections.ArrayList
     $sentByTenant = [ordered]@{}
@@ -2038,7 +1945,172 @@ function Invoke-SeedPhaseDocuments
 }
 
 # ---------------------------------------------------------------------------------------------
-# Phase 7 - backdating (SQL) and reads
+# Phase 7 - typed POVs
+# ---------------------------------------------------------------------------------------------
+
+function New-SeedPovFilter
+{
+    param($Template)
+
+    $leaf = [ordered]@{
+        attribute = $Template.AttributeKey
+        op = $Template.AttributeOp
+    }
+    if ($Template.AttributeOp -in @("eq", "in"))
+    {
+        $leaf["value"] = $Template.AttributeValue
+    }
+    return [ordered]@{ and = @($leaf) }
+}
+
+# The one document type of a POV. The busiest received types come first, so inboxes are not empty.
+# A tenant that received nothing in that role falls back to an owned type and gets an empty inbox.
+function Get-SeedPovTypes
+{
+    param($Tenant, [string] $TenantRole)
+
+    if ($TenantRole -ne "SENDER")
+    {
+        $received = $Tenant.ReceivedTypes[$TenantRole]
+        if ($received.Count -gt 0)
+        {
+            return @($received.GetEnumerator() |
+                Sort-Object -Property @{ Expression = "Value"; Descending = $true }, Key |
+                ForEach-Object { $_.Key })
+        }
+    }
+    return @($Tenant.ShapeVersions | ForEach-Object { $_.Id })
+}
+
+function Add-SeedPovs
+{
+    param($Tenant)
+
+    $definition = $Tenant.Definition
+    $catalog = $script:SeedPovCatalog
+    $partitionResult = Invoke-SeedTenantApi -Tenant $Tenant -Context "queue partitions" -Method GET -Route "/queue-partitions/"
+    $partitionByPath = @{}
+    foreach ($partition in @($partitionResult.Json.items)) { $partitionByPath[[string] $partition.path] = $partition.id }
+    foreach ($requiredPath in @("default", "system/errors", "sent", "received", "cc")) {
+        if (-not $partitionByPath.ContainsKey($requiredPath)) { throw "Fresh tenant is missing bootstrap partition '$requiredPath'." }
+    }
+    $rolePaths = @{ SENDER = "sent"; RECIPIENT = "received"; CC = "cc" }
+    $target = $definition.Povs
+    $usedTypes = @{ SENDER = 0; RECIPIENT = 0; CC = 0 }
+    for ($i = 0; $i -lt $target; $i++)
+    {
+        $template = $catalog[$i % $catalog.Count]
+        $name = $template.Name
+        if ($i -ge $catalog.Count) { $name = "{0} {1}" -f $template.Name, ([Math]::Floor($i / $catalog.Count) + 1) }
+
+        $types = @(Get-SeedPovTypes -Tenant $Tenant -TenantRole $template.TenantRole)
+        if ($types.Count -eq 0) { throw "Tenant '$($Tenant.Key)' has no document type for POV '$name'." }
+        $type = $types[$usedTypes[$template.TenantRole] % $types.Count]
+        $usedTypes[$template.TenantRole]++
+
+        $body = @{
+            display_name  = $name
+            description   = $template.Description
+            from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
+            to_datetime   = (Get-SeedIsoNow -AddMonths 12)
+            partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
+            shape_version_id = $type
+            filter        = (New-SeedPovFilter -Template $template)
+        }
+        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
+            -Route "/povs/" -Body $body -AllowStatus @(409, 422)
+        if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
+        [void] $Tenant.Povs.Add([pscustomobject]@{
+            Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
+            ShapeVersionId = $type
+            Filter = $body.filter
+        })
+    }
+}
+
+function Add-SeedPovGrants
+{
+    param($Tenant)
+
+    $povs = @($Tenant.Povs)
+    if ($povs.Count -eq 0) { return }
+
+    # The read phase authenticates as the bootstrap admin. Assign every POV to that identity, and
+    # make the first one its default because bootstrap sets none.
+    foreach ($pov in $povs)
+    {
+        $grant = Invoke-SeedTenantApi -Tenant $Tenant -Context "admin pov" -Method PUT `
+            -Route ("/identities/{0}/povs/{1}" -f $Tenant.AdminIdentityId, $pov.Id) `
+            -Body @{} -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428)
+        if (-not $grant.Ok)
+        {
+            throw "Admin POV grant unexpectedly failed for tenant $($Tenant.Key), POV $($pov.Id)."
+        }
+        if ($null -eq $Tenant.DefaultPovId)
+        {
+            Invoke-SeedTenantApi -Tenant $Tenant -Context "admin default pov" -Method PATCH `
+                -Route ("/identities/{0}/povs/{1}/default" -f $Tenant.AdminIdentityId, $pov.Id) `
+                -Body @{ is_default = $true; default_advance_cursor = $true } `
+                -Header @{ "If-Match" = $grant.ETag } | Out-Null
+            $Tenant.DefaultPovId = $pov.Id
+        }
+    }
+
+    $index = 0
+    foreach ($identity in $Tenant.Identities)
+    {
+        $pov = $povs[$index % $povs.Count]
+        Invoke-SeedTenantApi -Tenant $Tenant -Context "identity pov" -Method PUT `
+            -Route ("/identities/{0}/povs/{1}" -f $identity.Id, $pov.Id) `
+            -Body @{} `
+            -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428) | Out-Null
+        $index++
+    }
+}
+
+<#
+.SYNOPSIS
+Creates the typed POVs, their grants and the admin defaults.
+
+.DESCRIPTION
+A POV needs access to its document type. A tenant gains access to a received type with its first
+delivery, so this runs after routing.
+#>
+function Invoke-SeedPhasePovs
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenants,
+        [Parameter(Mandatory = $true)] $ShareRecords
+    )
+
+    Write-SeedPhase "Phase 7/9 - typed POVs, defaults and grants"
+    foreach ($key in $Tenants.Keys)
+    {
+        $tenant = $Tenants[$key]
+        Add-SeedPovs -Tenant $tenant
+        Add-SeedPovGrants -Tenant $tenant
+        Write-SeedStep ("{0,-10} povs {1,-4} received types {2}" -f $key, $tenant.Povs.Count, `
+            $tenant.ReceivedTypes.RECIPIENT.Count)
+    }
+
+    # Foreign identities get a POV of the tenant that they were shared into.
+    $index = 0
+    foreach ($record in @($ShareRecords | Where-Object { $_.Kind -eq "IDENTITY" -and $_.Grant }))
+    {
+        $grantee = $Tenants[$record.GranteeKey]
+        $povs = @($grantee.Povs)
+        if ($povs.Count -eq 0) { continue }
+        $pov = $povs[$index % $povs.Count]
+        $index++
+        $result = Invoke-SeedTenantApi -Tenant $grantee -Context "foreign pov grant" -Method PUT `
+            -Route ("/identities/{0}/povs/{1}" -f $record.IdentityId, $pov.Id) -Body @{} `
+            -Header @{ "If-None-Match" = "*" } -AllowStatus @(403, 409, 412, 422, 428)
+        if ($result.Ok) { $record.Pov = $pov.Name }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Phases 8 and 9 - backdating (SQL) and reads
 # ---------------------------------------------------------------------------------------------
 
 <#
@@ -2086,7 +2158,7 @@ function Invoke-SeedPhaseBackdate
 {
     param([int] $Days = 90)
 
-    Write-SeedPhase "Phase 7/8 - backdating documents across the last $Days days"
+    Write-SeedPhase "Phase 8/9 - backdating documents across the last $Days days"
 
     # These are local fixture-maintenance updates, not product writes. FORCE RLS and the append-only
     # trigger are relaxed inside one transaction and restored before commit. An error rolls back all of it.
@@ -2152,15 +2224,15 @@ function Invoke-SeedPhaseReads
         [int] $MaxPagesPerPov = 6
     )
 
-    Write-SeedPhase "Phase 8/8 - advancing read cursors"
+    Write-SeedPhase "Phase 9/9 - advancing read cursors"
     $index = 0
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
         $index++
-        # Leave every third admin entirely untouched for the "never read" state. Tenant admins
-        # are assigned the bootstrap default POV, not every custom POV created later.
-        if ($index % 3 -eq 0)
+        # Leave every third admin entirely untouched for the "never read" state. A tenant
+        # without POVs has nothing to read.
+        if ($index % 3 -eq 0 -or $tenant.Povs.Count -eq 0)
         {
             Write-SeedStep ("{0,-10} left unread" -f $key)
             continue
@@ -2237,7 +2309,7 @@ function Export-SeedManifest
             counts          = [ordered]@{
                 aliases = $tenant.Aliases.Count + 1
                 roles = $tenant.Roles.Count + 2
-                povs = $tenant.Povs.Count + 1
+                povs = $tenant.Povs.Count
                 shapes = $tenant.ShapeVersions.Count
                 shape_lineages = $tenant.Shapes.Count
                 tenant_attribute_definitions = $tenant.AttributeDefinitions.Count

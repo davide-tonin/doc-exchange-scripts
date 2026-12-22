@@ -84,7 +84,7 @@ if ($null -ne $previousListener) { $previousApplicationPid = $previousListener.O
 
 if (-not $SkipReset)
 {
-    Write-SeedPhase "Phase 0/8 - resetting and migrating the local QA database"
+    Write-SeedPhase "Phase 0/9 - resetting and migrating the local QA database"
     & "$PSScriptRoot\qa-db-reset.ps1" -ServiceRepository $serviceRepositoryPath -DatabaseRepository $DatabaseRepository
     if ($LASTEXITCODE -ne 0) { throw "Database reset failed." }
 
@@ -211,21 +211,28 @@ SELECT CONCAT_WS('|',
         AND TO_REGCLASS('de_schema.queue_ruleset') IS NOT NULL
         AND EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'de_schema'::REGNAMESPACE
             AND proname = 'route_turn'),
-    EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'queueworker_user' AND rolcanlogin)
+    EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'queueworker_user' AND rolcanlogin),
+    (
+        SELECT COUNT(*) = 2
+        FROM information_schema.columns
+        WHERE table_schema = 'de_schema'
+          AND table_name IN ('pov', 'trace')
+          AND column_name = 'shape_vid'
+    )
 );
 "@ | Out-String).Trim()
 
-if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
+if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
 {
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
-        "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
+        "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
         "clean/migrate rebuilds exact V001..V071 with identity credential expiry, hashed DOMAIN " +
         "verification, tenant attribute definitions, immutable Shape snapshots, exact Document " +
-        "Shape ids/attributes, explicit Shape shares, and document routing before the service or UI reads the database.")
+        "Shape ids/attributes, explicit Shape shares, document routing, and typed POVs before the service or UI reads the database.")
 }
 Write-SeedStep "Published database contract V001..V071 with credential expiry, DOMAIN verification, and feature schema is exact"
 
-# --- Phases 1-8 ---------------------------------------------------------------------------------
+# --- Phases 1-9 ---------------------------------------------------------------------------------
 
 $dataset = Get-SeedDataset -Scale $Scale
 Write-SeedStep ("dataset '{0}': {1} tenants, seed {2}" -f $Scale, $dataset.Tenants.Count, $Seed)
@@ -237,6 +244,7 @@ Invoke-SeedPhaseAliasPromotion -Tenants $tenants
 $shareRecords = Invoke-SeedPhaseCrossTenant -Tenants $tenants -Dataset $dataset -Seed $Seed
 $documentsSent = Invoke-SeedPhaseDocuments -Tenants $tenants -Dataset $dataset -Seed $Seed -Password $LoginPassword
 Wait-SeedRouting
+Invoke-SeedPhasePovs -Tenants $tenants -ShareRecords $shareRecords
 Invoke-SeedPhaseBackdate -Days $BackdateDays
 Invoke-SeedPhaseReads -Tenants $tenants -Password $LoginPassword
 
@@ -272,7 +280,7 @@ if (-not $SkipPostmanEnvironment)
         Set-Value "primary_tenant_id" $primary.TenantId
         Set-Value "primary_admin_identity_id" $primary.AdminIdentityId
         Set-Value "primary_admin_role_id" $primary.AdminRoleId
-        Set-Value "primary_default_pov_id" $primary.DefaultPovId
+        Set-Value "primary_pov_id" $primary.DefaultPovId
         Set-Value "primary_access_token" $primary.AccessToken "secret"
         Set-Value "peer_email" $peer.Email
         Set-Value "peer_password" $LoginPassword "secret"
@@ -281,7 +289,7 @@ if (-not $SkipPostmanEnvironment)
         Set-Value "peer_tenant_id" $peer.TenantId
         Set-Value "peer_admin_identity_id" $peer.AdminIdentityId
         Set-Value "peer_admin_role_id" $peer.AdminRoleId
-        Set-Value "peer_default_pov_id" $peer.DefaultPovId
+        Set-Value "peer_pov_id" $peer.DefaultPovId
         Set-Value "peer_access_token" $peer.AccessToken "secret"
 
         [IO.File]::WriteAllText($environmentPath, ($document | ConvertTo-Json -Depth 100), [Text.UTF8Encoding]::new($false))

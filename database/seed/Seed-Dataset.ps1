@@ -64,13 +64,15 @@ $script:SeedRoleCatalog = @(
     @{ Name = "Tenant Admin (delegato)";    Description = "Amministrazione delegata senza invio documenti.";     Allow = @("IDENTITY_CREATE", "IDENTITY_READ", "IDENTITY_UPDATE", "ROLE_CREATE", "ROLE_READ", "ROLE_UPDATE", "IDENTITY_ROLE_CREATE", "IDENTITY_ROLE_READ", "TENANT_SETTINGS_READ", "TENANT_SETTINGS_UPDATE") }
 )
 
+# A POV reads one exact Shape version. New-SeedPovs picks it per tenant: an owned version for SENDER,
+# one the tenant really received for RECIPIENT and CC.
 $script:SeedPovCatalog = @(
     @{ Name = "Inbox - tutti";                   Description = "Documenti ricevuti con lo scopo risolto.";            TenantRole = "RECIPIENT"; Months = 36; AttributeKey = "purpose"; AttributeOp = "exists" },
     @{ Name = "Inbox - standard";                Description = "Documenti ricevuti con scopo standard.";              TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "purpose"; AttributeOp = "eq"; AttributeValue = "STANDARD" },
     @{ Name = "Inbox - standard o express";      Description = "Documenti ricevuti standard o express.";             TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "purpose"; AttributeOp = "in"; AttributeValue = @("STANDARD", "EXPRESS") },
     @{ Name = "Archivio CC con commento";        Description = "Copie con commento presente, anche nullo.";           TenantRole = "CC";        Months = 36; AttributeKey = "comment"; AttributeOp = "exists" },
-    @{ Name = "Inviati senza commento";          Description = "Traffico in uscita con commento omesso.";             TenantRole = "SENDER";    Months = 3;  UseExactShape = $true; AttributeKey = "comment"; AttributeOp = "is_missing" },
-    @{ Name = "Inviati con commento nullo";      Description = "Traffico in uscita con commento esplicitamente nullo."; TenantRole = "SENDER"; Months = 24; UseExactShape = $true; AttributeKey = "comment"; AttributeOp = "is_null" },
+    @{ Name = "Inviati senza commento";          Description = "Traffico in uscita con commento omesso.";             TenantRole = "SENDER";    Months = 3;  AttributeKey = "comment"; AttributeOp = "is_missing" },
+    @{ Name = "Inviati con commento nullo";      Description = "Traffico in uscita con commento esplicitamente nullo."; TenantRole = "SENDER"; Months = 24; AttributeKey = "comment"; AttributeOp = "is_null" },
     @{ Name = "Trasporti express";               Description = "Documenti ricevuti con scopo express.";               TenantRole = "RECIPIENT"; Months = 18; AttributeKey = "purpose"; AttributeOp = "eq"; AttributeValue = "EXPRESS" },
     @{ Name = "Con commento presente";           Description = "Documenti con commento presente, nullo o valorizzato."; TenantRole = "RECIPIENT"; Months = 36; AttributeKey = "comment"; AttributeOp = "exists" },
     @{ Name = "Storico senza commento";          Description = "Finestra storica sui documenti senza commento.";     TenantRole = "RECIPIENT"; Months = 120; AttributeKey = "comment"; AttributeOp = "is_missing" },
@@ -284,7 +286,7 @@ function Get-SeedDataset
     }
 
     # Volumes are TOTALS including what fn_tenant_bootstrap already created (1 identity,
-    # 2 roles, 1 POV, 1 canonical alias per tenant).
+    # 2 roles, 1 canonical alias per tenant). Bootstrap creates no POV.
     $tenants = @(
         [ordered]@{
             Key = "aurora"; DisplayName = "Aurora Logistics S.r.l."; Type = "COMPANY"
@@ -385,7 +387,7 @@ function Get-SeedDataset
             Key = "murano"; DisplayName = "Vetreria Murano S.r.l."; Type = "COMPANY"
             Email = "seed_murano@$EmailDomain"; Domain = "vetreriamurano.it"
             Note = "Bootstrap only: every list empty, for the empty-state screens."
-            Identities = 1; Roles = 2; Povs = 1; Shapes = 0; TenantAttributeDefinitions = 0
+            Identities = 1; Roles = 2; Povs = 0; Shapes = 0; TenantAttributeDefinitions = 0
             Aliases = 1; Groups = 0; Sends = 0
             EmailAliases = @()
             VatId = $null
@@ -407,7 +409,7 @@ function Get-SeedDataset
         }
         # Murano must stay empty at any scale.
         $murano = $tenants | Where-Object { $_.Key -eq "murano" }
-        $murano.Identities = 1; $murano.Roles = 2; $murano.Povs = 1
+        $murano.Identities = 1; $murano.Roles = 2; $murano.Povs = 0
         $murano.Shapes = 0; $murano.Aliases = 1; $murano.Groups = 0; $murano.Sends = 0
     }
 

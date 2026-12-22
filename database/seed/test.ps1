@@ -191,6 +191,7 @@ foreach ($required in @(
     "fn_alias_domain_verify_publish",
     "outbox_document",
     "route_turn",
+    "shape_vid",
     "Wait-SeedRouting"
 ))
 {
@@ -213,6 +214,8 @@ $script:shapeShareSequence = 0
 $script:shapeShareStates = @{}
 $script:shapeShareRequests = New-Object System.Collections.ArrayList
 $script:povSequence = 0
+$script:povGrants = New-Object System.Collections.ArrayList
+$script:povDefaults = New-Object System.Collections.ArrayList
 $script:povRequests = New-Object System.Collections.ArrayList
 $script:queueReadRequests = New-Object System.Collections.ArrayList
 function Assert-SeedApiKeyCredential
@@ -403,6 +406,7 @@ function Invoke-SeedTenantApi
     }
     if ($Method -eq "POST" -and $Route -eq "/povs/")
     {
+        if (-not $Body.shape_version_id) { throw "POV seed must name its document type" }
         if (-not $Body.partition_id -or $Body.ContainsKey("tenant_role")) { throw "POV seed must subscribe to its resolved partition" }
         $script:povSequence++
         [void] $script:povRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
@@ -411,8 +415,15 @@ function Invoke-SeedTenantApi
             Json = [pscustomobject]@{ id = "pov-$($script:povSequence)" }
         }
     }
-    if ($Method -eq "PUT" -and $Route -match '^/identities/[^/]+/povs/[^/]+$')
+    if ($Method -eq "PUT" -and $Route -match '^/identities/([^/]+)/povs/([^/]+)$')
     {
+        [void] $script:povGrants.Add("$($Matches[1])|$($Matches[2])")
+        return [pscustomobject]@{ Ok = $true; Status = 200; ETag = '"grant"'; Json = [pscustomobject]@{} }
+    }
+    if ($Method -eq "PATCH" -and $Route -match '^/identities/([^/]+)/povs/([^/]+)/default$')
+    {
+        if (-not $Body.is_default -or $Header["If-Match"] -ne '"grant"') { throw "POV default must use the grant ETag" }
+        [void] $script:povDefaults.Add("$($Matches[1])|$($Matches[2])")
         return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{} }
     }
     if ($Method -eq "GET" -and $Route -match '^/documents/\?pov=([^&]+)&advance_cursor=false&direction=FORWARD$')
@@ -548,11 +559,13 @@ function New-FeatureSeedTenant
         Email = "$Key@example.test"
         AdminIdentityId = "$Key-admin"
         DocsRoleId = "$Key-docs-role"
-        DefaultPovId = "$Key-default-pov"
+        CanonicalAlias = "$Key`:canonical"
+        DefaultPovId = $null
+        ReceivedTypes = @{ RECIPIENT = @{}; CC = @{} }
         Definition = [ordered]@{
             TenantAttributeDefinitions = $DefinitionCount
             Shapes = $ShapeVersionCount
-            Povs = 1
+            Povs = 0
         }
         AttributeDefinitions = New-Object System.Collections.ArrayList
         Povs = New-Object System.Collections.ArrayList
@@ -688,6 +701,7 @@ if (($persistedExactIds -join ",") -ne ($expectedExactIds -join ","))
 $featureTenant["AccessToken"] = "offline-token"
 $recipientTenant = [ordered]@{
     Key = "receiver"; CanonicalAlias = "receiver:canonical"; TenantId = "receiver-tenant"
+    ReceivedTypes = @{ RECIPIENT = @{}; CC = @{} }
 }
 $documentTenants = [ordered]@{ feature = $featureTenant; receiver = $recipientTenant }
 $documentDataset = [ordered]@{ TrafficWeights = @{ feature = @{ receiver = 1 } } }
@@ -724,6 +738,10 @@ if (-not $documentRejectCaught)
     throw "Document chunk silently accepted a rejected configured volume send."
 }
 $script:documentRejectFixture = $false
+if ((($recipientTenant.ReceivedTypes.RECIPIENT.Values | Measure-Object -Sum).Sum) -ne 13)
+{
+    throw "Document chunk did not record the received type of every accepted send."
+}
 $ownedExactIds = @($featureTenant.ShapeVersions | ForEach-Object { $_.Id })
 $currentExactIds = @($featureTenant.Shapes | ForEach-Object { $_.Id })
 $sentExactIds = New-Object System.Collections.ArrayList
@@ -780,30 +798,47 @@ if (-not $explicitNullSeen -or -not $missingOptionalSeen -or -not $manualStringS
     throw "Document chunk missed nullable, missing-optional, manual-string, or old-version coverage."
 }
 
-$featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count + 1
-Add-SeedPovs -Tenant $featureTenant -Random (New-SeedRandom 105)
+$featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count
+$featureTenant.ReceivedTypes.RECIPIENT["rare-received-type"] = 1
+$featureTenant.ReceivedTypes.RECIPIENT["busy-received-type"] = 9
+$shareRecord = [pscustomobject]@{
+    Kind = "IDENTITY"; IdentityId = "foreign-identity"; GranteeKey = "feature"; Grant = $true; Pov = $null
+}
+Invoke-SeedPhasePovs -Tenants ([ordered]@{ feature = $featureTenant }) -ShareRecords @($shareRecord)
+$firstPov = $featureTenant.Povs[0].Id
+if (($script:povDefaults -join ",") -ne "feature-admin|$firstPov" -or $featureTenant.DefaultPovId -ne $firstPov -or
+    @($script:povGrants | Where-Object { $_ -like "feature-admin|*" }).Count -ne $featureTenant.Povs.Count -or
+    $script:povGrants -notcontains "foreign-identity|$firstPov" -or $shareRecord.Pov -ne $featureTenant.Povs[0].Name)
+{
+    throw "POV phase did not grant every POV, set one default, and grant the shared identity."
+}
+$emptyTenant = New-FeatureSeedTenant -Key "empty" -DefinitionCount 0 -ShapeVersionCount 0
+Add-SeedPovs -Tenant $emptyTenant
+Add-SeedPovGrants -Tenant $emptyTenant
+if ($emptyTenant.Povs.Count -ne 0 -or $null -ne $emptyTenant.DefaultPovId)
+{
+    throw "A tenant without configured POVs must stay empty."
+}
 if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count -or
     $script:povRequests.Count -ne $script:SeedPovCatalog.Count)
 {
     throw "POV seed did not create every V2 filter template."
 }
 $seenAttributeOps = New-Object System.Collections.ArrayList
-$exactShapeLeafCount = 0
+$partitionTypes = @{ "partition-received" = @("busy-received-type", "rare-received-type"); "partition-sent" = $ownedExactIds; "partition-cc" = $ownedExactIds }
+if ($script:povRequests[0].Body.shape_version_id -ne "busy-received-type")
+{
+    throw "The first received POV does not read the busiest received type."
+}
 foreach ($request in $script:povRequests)
 {
+    if ($request.Body.shape_version_id -notin $partitionTypes[$request.Body.partition_id])
+    {
+        throw "POV type is neither owned nor received by the tenant."
+    }
     $filter = $request.Body.filter
     foreach ($leaf in @($filter.and))
     {
-        if ($leaf.Contains("field"))
-        {
-            if ($leaf.field -ne "doc_shape_version_id" -or $leaf.op -ne "eq" -or
-                $leaf.value -notin $ownedExactIds)
-            {
-                throw "POV exact Shape leaf is not an owned external ROW UUID equality."
-            }
-            $exactShapeLeafCount++
-            continue
-        }
         if (-not $leaf.Contains("attribute") -or
             $leaf.attribute -notin @("purpose", "comment") -or
             $leaf.op -notin @("eq", "in", "exists", "is_missing", "is_null"))
@@ -822,12 +857,9 @@ foreach ($request in $script:povRequests)
     }
 }
 $expectedOps = @("eq", "exists", "in", "is_missing", "is_null")
-if ((@($seenAttributeOps | Sort-Object -Unique) -join ",") -ne ($expectedOps -join ",") -or
-    $exactShapeLeafCount -ne @($script:SeedPovCatalog | Where-Object {
-        $_.Contains("UseExactShape") -and $_.UseExactShape
-    }).Count)
+if ((@($seenAttributeOps | Sort-Object -Unique) -join ",") -ne ($expectedOps -join ","))
 {
-    throw "POV seed did not cover all five attribute operators and every declared exact Shape leaf."
+    throw "POV seed did not cover all five attribute operators."
 }
 $povJson = ConvertTo-SeedJson @($script:povRequests | ForEach-Object { $_.Body.filter })
 if ($povJson -match '"field":"(doc_shape|doc_subject)"' -or $povJson -match '"subject"')
@@ -995,4 +1027,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V071 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, exact Shape/eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V071 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
