@@ -110,7 +110,7 @@ foreach ($scale in @("Fast", "Full"))
     $dataset = Get-SeedDataset -Scale $scale
     if ($dataset.Caps.Shapes -ne 100)
     {
-        throw "Unexpected $scale persisted Shape-version cap."
+        throw "Unexpected $scale Shape cap."
     }
     $definitionCounts = @($dataset.Tenants | ForEach-Object { $_.TenantAttributeDefinitions } |
         Sort-Object -Unique)
@@ -191,7 +191,7 @@ foreach ($required in @(
     "fn_alias_domain_verify_publish",
     "outbox_document",
     "route_turn",
-    "shape_vid",
+    "shape_sid",
     "Wait-SeedRouting"
 ))
 {
@@ -206,9 +206,9 @@ $script:oauth2Proofs = 0
 $script:oauth2Rejections = 0
 $script:attributeDefinitionSequence = 0
 $script:attributeDefinitionRequests = New-Object System.Collections.ArrayList
-$script:shapeLineageSequence = 0
+$script:shapeSequence = 0
 $script:shapeVersionSequence = 0
-$script:shapeRoutes = @{}
+$script:shapeETags = @{}
 $script:shapeRequests = New-Object System.Collections.ArrayList
 $script:shapeShareSequence = 0
 $script:shapeShareStates = @{}
@@ -276,6 +276,21 @@ function Get-MockedShapeSnapshot
     }
     return $snapshot.ToArray()
 }
+function New-MockedShapeResponse
+{
+    param($Tenant, $Body, [string] $ShapeId, [string] $Method, [string] $Route, [int] $Status)
+    $versionId = "shape-version-$($script:shapeVersionSequence)"
+    $script:shapeETags[$ShapeId] = '"{0}"' -f $versionId
+    [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
+    return [pscustomobject]@{
+        Ok = $true; Status = $Status; ETag = $script:shapeETags[$ShapeId]
+        Json = [pscustomobject]@{
+            id = $ShapeId; version_id = $versionId; public_version = $Body.public_version
+            normalized_name = $Body.name.ToLowerInvariant()
+            attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
+        }
+    }
+}
 function Invoke-SeedTenantApi
 {
     param($Tenant, [string] $Context, [string] $Method, [string] $Route, $Body,
@@ -316,46 +331,24 @@ function Invoke-SeedTenantApi
     }
     if ($Route -eq "/shapes/" -and $Method -eq "POST")
     {
-        $script:shapeLineageSequence++
+        $script:shapeSequence++
         $script:shapeVersionSequence++
-        $stableId = "shape-stable-$($script:shapeLineageSequence)"
-        $versionId = "shape-version-$($script:shapeVersionSequence)"
-        $script:shapeRoutes[$versionId] = [pscustomobject]@{ StableId = $stableId; Version = 1 }
-        [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
-        return [pscustomobject]@{
-            Ok = $true; Status = 201; ETag = ('"{0}"' -f $versionId)
-            Json = [pscustomobject]@{
-                id = $stableId; version_id = $versionId; version = 1
-                normalized_name = $Body.name.ToLowerInvariant()
-                attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
-            }
-        }
+        $shapeId = "shape-stable-$($script:shapeSequence)"
+        return New-MockedShapeResponse -Tenant $Tenant -Body $Body -ShapeId $shapeId -Method $Method -Route $Route -Status 201
     }
-    if ($Method -eq "PUT" -and $Route -match '^/shapes/[^/]+$')
+    if ($Method -eq "PATCH" -and $Route -match '^/shapes/([^/]+)$')
     {
-        $priorVersionId = $Route.Substring("/shapes/".Length)
-        if (-not $script:shapeRoutes.ContainsKey($priorVersionId))
+        $shapeId = $Matches[1]
+        if (-not $script:shapeETags.ContainsKey($shapeId) -or $Header["If-Match"] -ne $script:shapeETags[$shapeId])
         {
-            throw "Unexpected mocked Shape revision base '$priorVersionId'."
+            throw "Shape edit of '$shapeId' did not use the id and the last ETag."
         }
-        $prior = $script:shapeRoutes[$priorVersionId]
         $script:shapeVersionSequence++
-        $versionId = "shape-version-$($script:shapeVersionSequence)"
-        $version = [int] $prior.Version + 1
-        $script:shapeRoutes[$versionId] = [pscustomobject]@{ StableId = $prior.StableId; Version = $version }
-        [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
-        return [pscustomobject]@{
-            Ok = $true; Status = 200; ETag = ('"{0}"' -f $versionId)
-            Json = [pscustomobject]@{
-                id = $prior.StableId; version_id = $versionId; version = $version
-                normalized_name = $Body.name.ToLowerInvariant()
-                attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
-            }
-        }
+        return New-MockedShapeResponse -Tenant $Tenant -Body $Body -ShapeId $shapeId -Method $Method -Route $Route -Status 200
     }
     if ($Method -eq "PUT" -and $Route -match '^/shapes/([^/]+)/shares/([^/]+)$')
     {
-        $shapeVersionId = $Matches[1]
+        $shapeId = $Matches[1]
         $granteeTenantId = $Matches[2]
         [void] $script:shapeShareRequests.Add([pscustomobject]@{
             Method = $Method; Route = $Route; Header = $Header; Body = $Body
@@ -371,7 +364,7 @@ function Invoke-SeedTenantApi
         $script:shapeShareSequence++
         $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
         $state = [pscustomobject]@{
-            ShapeVersionId = $shapeVersionId; GranteeTenantId = $granteeTenantId
+            ShapeId = $shapeId; GranteeTenantId = $granteeTenantId
             Status = "ENABLED"; ETag = $etag
         }
         $script:shapeShareStates[$Route] = $state
@@ -395,7 +388,7 @@ function Invoke-SeedTenantApi
         $script:shapeShareSequence++
         $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
         $state = [pscustomobject]@{
-            ShapeVersionId = $prior.ShapeVersionId; GranteeTenantId = $prior.GranteeTenantId
+            ShapeId = $prior.ShapeId; GranteeTenantId = $prior.GranteeTenantId
             Status = $Body.status; ETag = $etag
         }
         $script:shapeShareStates[$resourceRoute] = $state
@@ -408,7 +401,7 @@ function Invoke-SeedTenantApi
     }
     if ($Method -eq "POST" -and $Route -eq "/povs/")
     {
-        if (-not $Body.shape_version_id) { throw "POV seed must name its document type" }
+        if (-not $Body.shape_id) { throw "POV seed must name its document type" }
         if (-not $Body.partition_id -or $Body.ContainsKey("tenant_role")) { throw "POV seed must subscribe to its resolved partition" }
         $script:povSequence++
         [void] $script:povRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
@@ -631,20 +624,22 @@ if ($featureTenant.AttributeDefinitions.Count -ne 2 -or
     $featureTenant.ShapeVersions.Count -ne 6 -or
     @($featureTenant.Shapes | Where-Object { $_.Versions.Count -ne 3 }).Count -ne 0)
 {
-    throw "Tenant definitions or persisted Shape-version accounting is not exact."
+    throw "Tenant definitions or Shape accounting is not exact."
 }
 
 $featureShapeRequests = @($script:shapeRequests)
-if ($featureShapeRequests.Count -ne 6 -or
-    @($featureShapeRequests | Where-Object { $_.Method -eq "POST" }).Count -ne 2 -or
-    @($featureShapeRequests | Where-Object { $_.Method -eq "PUT" }).Count -ne 4)
+if ($featureShapeRequests.Count -ne 7 -or
+    (@($featureShapeRequests | Where-Object { $_.Method -eq "POST" } |
+        ForEach-Object { $_.Body.public_version }) -join ",") -ne "1,2,3,1,2,3" -or
+    @($featureShapeRequests | Where-Object { $_.Method -eq "PATCH" -and $_.Body.status -eq "ENABLED" }).Count -ne 1)
 {
-    throw "Expected two Shape creates plus four immutable revisions."
+    throw "Expected three public versions of two names plus one edit."
 }
 foreach ($request in $featureShapeRequests)
 {
-    if (($request.Body.Keys -join ",") -ne
-        "name,description,schema,tenant_attribute_bindings,attributes" -or
+    $expectedKeys = "name,public_version,description,schema,tenant_attribute_bindings,attributes"
+    if ($request.Method -eq "PATCH") { $expectedKeys += ",status" }
+    if (($request.Body.Keys -join ",") -ne $expectedKeys -or
         @($request.Body.tenant_attribute_bindings).Count -ne 2 -or
         @($request.Body.attributes).Count -ne 3)
     {
@@ -670,10 +665,10 @@ foreach ($request in $featureShapeRequests)
         throw "Shape snapshot does not cover inferred, required manual, and nullable manual attributes."
     }
 }
-if (@($featureShapeRequests | Where-Object { $_.Method -eq "PUT" } |
+if (@($featureShapeRequests | Where-Object { $_.Body.public_version -gt 1 } |
         Where-Object { @($_.Body.attributes[1].enum_values).Count -ne 4 }).Count -ne 0)
 {
-    throw "Shape revisions did not receive a distinct immutable attribute snapshot."
+    throw "A new public version did not receive its own attributes."
 }
 
 $zeroCatalogTenant = New-FeatureSeedTenant -Key "zero" -DefinitionCount 0 -ShapeVersionCount 1
@@ -692,7 +687,7 @@ Add-SeedTenantAttributeDefinitions -Tenant $capTenant
 Add-SeedShapes -Tenant $capTenant -Random (New-SeedRandom 103)
 if ($capTenant.ShapeVersions.Count -ne 100 -or $capTenant.Shapes.Count -ne 94)
 {
-    throw "Persisted Shape-version cap fixture is not exactly 100 versions across 94 lineages."
+    throw "Shape cap fixture is not exactly 100 Shapes across 94 names."
 }
 
 $shapeShareTenants = [ordered]@{
@@ -729,10 +724,10 @@ if ($disabledSharePatch.Body.status -ne "DISABLED" -or
 }
 $expectedExactIds = @($featureTenant.ShapeVersions[0].Id, $featureTenant.ShapeVersions[-1].Id)
 $persistedExactIds = @($shapeShareRecords | Where-Object { -not $_.ExpectedConflict } |
-    ForEach-Object { $_.ShapeVersionId })
+    ForEach-Object { $_.ShapeId })
 if (($persistedExactIds -join ",") -ne ($expectedExactIds -join ","))
 {
-    throw "Shape shares did not use the retained exact Shape-version UUIDs."
+    throw "Shape shares did not use the Shape ids."
 }
 
 $featureTenant["AccessToken"] = "offline-token"
@@ -780,7 +775,7 @@ if ((($recipientTenant.ReceivedTypes.RECIPIENT.Values | Measure-Object -Sum).Sum
     throw "Document chunk did not record the received type of every accepted send."
 }
 $ownedExactIds = @($featureTenant.ShapeVersions | ForEach-Object { $_.Id })
-$currentExactIds = @($featureTenant.Shapes | ForEach-Object { $_.Id })
+$currentExactIds = @($featureTenant.Shapes | ForEach-Object { $_.Versions[-1].Id })
 $sentExactIds = New-Object System.Collections.ArrayList
 $explicitNullSeen = $false
 $missingOptionalSeen = $false
@@ -788,9 +783,9 @@ $manualStringSeen = $false
 foreach ($body in $script:documentBodies)
 {
     if (($body.Keys -join ",") -ne
-        "recipients,cc,shape_version_id,attributes,data,delivery_guarantee" -or
+        "recipients,cc,shape_id,attributes,data,delivery_guarantee" -or
         $body.Contains("subject") -or $body.Contains("shape") -or $body.Contains("sender") -or
-        $body.shape_version_id -notin $ownedExactIds)
+        $body.shape_id -notin $ownedExactIds)
     {
         throw "Document body is not the exact owner-controlled subject-free envelope."
     }
@@ -804,7 +799,7 @@ foreach ($body in $script:documentBodies)
     {
         throw "Generated document_no does not satisfy the published attribute-value grammar."
     }
-    [void] $sentExactIds.Add($body.shape_version_id)
+    [void] $sentExactIds.Add($body.shape_id)
     if (-not $body.attributes.Contains("purpose") -or
         $body.attributes.purpose -notin @("STANDARD", "EXPRESS", "AUDIT") -or
         $body.attributes.Contains("document_no"))
@@ -820,7 +815,7 @@ foreach ($body in $script:documentBodies)
     else { $missingOptionalSeen = $true }
 
     $shapeVersion = @($featureTenant.ShapeVersions |
-        Where-Object { $_.Id -eq $body.shape_version_id })[0]
+        Where-Object { $_.Id -eq $body.shape_id })[0]
     $template = @($script:SeedShapeCatalog |
         Where-Object { $_.Name -eq $shapeVersion.TemplateName })[0]
     $pointerField = $template.AttributePointer.Substring(1)
@@ -869,13 +864,13 @@ if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count -or
 }
 $seenAttributeOps = New-Object System.Collections.ArrayList
 $partitionTypes = @{ "partition-received" = @("busy-received-type", "rare-received-type"); "partition-sent" = $ownedExactIds; "partition-cc" = $ownedExactIds }
-if ($script:povRequests[0].Body.shape_version_id -ne "busy-received-type")
+if ($script:povRequests[0].Body.shape_id -ne "busy-received-type")
 {
     throw "The first received POV does not read the busiest received type."
 }
 foreach ($request in $script:povRequests)
 {
-    if ($request.Body.shape_version_id -notin $partitionTypes[$request.Body.partition_id])
+    if ($request.Body.shape_id -notin $partitionTypes[$request.Body.partition_id])
     {
         throw "POV type is neither owned nor received by the tenant."
     }
@@ -1071,4 +1066,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V083 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V083 schema and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."

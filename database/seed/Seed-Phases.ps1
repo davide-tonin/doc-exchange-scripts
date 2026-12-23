@@ -436,7 +436,7 @@ function Add-SeedTenantAttributeDefinitions
 
 function New-SeedShapeBody
 {
-    param($Tenant, $Template, [string] $Name, [int] $Revision = 0)
+    param($Tenant, $Template, [string] $Name, [int] $PublicVersion = 1)
 
     $tenantBindings = @()
     foreach ($definition in $Tenant.AttributeDefinitions)
@@ -448,7 +448,7 @@ function New-SeedShapeBody
     }
 
     $purposeValues = @("STANDARD", "EXPRESS", "AUDIT")
-    if ($Revision -gt 0) { $purposeValues += ("REVISION_{0}" -f $Revision) }
+    if ($PublicVersion -gt 1) { $purposeValues += ("VERSION_{0}" -f $PublicVersion) }
     $localAttributes = @(
         [ordered]@{
             key         = "document_no"
@@ -482,6 +482,7 @@ function New-SeedShapeBody
 
     return [ordered]@{
         name                      = $Name
+        public_version            = $PublicVersion
         description               = $Template.Description
         schema                    = $Template.Schema
         tenant_attribute_bindings = $tenantBindings
@@ -498,9 +499,9 @@ function Add-SeedShapes
     $targetVersionCount = [int] $definition.Shapes
     if ($targetVersionCount -eq 0) { return }
 
-    # Keep two revisions on up to three early lineages while treating the configured Shape volume
-    # as the service's persisted-version quota, not a distinct-lineage count.
-    $lineageCount = if ($targetVersionCount -ge 9)
+    # Up to three names exist in three public versions. Every public version is a Shape of its own, so
+    # the configured volume is the number of Shapes and not the number of names.
+    $nameCount = if ($targetVersionCount -ge 9)
     {
         $targetVersionCount - 6
     }
@@ -508,82 +509,70 @@ function Add-SeedShapes
     {
         [int] [Math]::Ceiling($targetVersionCount / 3.0)
     }
-    $revisionBudget = $targetVersionCount - $lineageCount
+    $extraVersions = $targetVersionCount - $nameCount
 
-    for ($i = 0; $i -lt $lineageCount; $i++)
+    for ($i = 0; $i -lt $nameCount; $i++)
     {
         $template = $catalog[$i % $catalog.Count]
         $name = $template.Name
         if ($i -ge $catalog.Count) { $name = "{0} {1}" -f $template.Name, ([Math]::Floor($i / $catalog.Count) + 1) }
 
-        $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name
-        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape" -Method POST `
-            -Route "/shapes/" -Body $body -AllowStatus @(409, 422)
-        if (-not $result.Ok) { [void] $Tenant.CapHits.Add("shape=$($result.Status)"); break }
+        $publicVersions = 1
+        if ($i -lt 3) { $publicVersions += [int] [Math]::Min(2, $extraVersions) }
+        $extraVersions -= $publicVersions - 1
 
         $versions = New-Object System.Collections.ArrayList
-        $createdVersion = [pscustomobject]@{
-            Id         = $result.Json.version_id
-            StableId   = $result.Json.id
-            Version    = $result.Json.version
-            Name       = $name
-            TemplateName = $template.Name
-            Attributes = @($result.Json.attributes)
-            ETag       = $result.ETag
-        }
-        [void] $versions.Add($createdVersion)
-        [void] $Tenant.ShapeVersions.Add($createdVersion)
-        $shape = [pscustomobject]@{
-            # Shape item endpoints take the ROW/version id. `id` is the stable lineage id and
-            # deliberately fails the ROW checksum used by @ValidObfuscatedId.
-            Id             = $result.Json.version_id
-            StableId       = $result.Json.id
-            Name           = $name
-            NormalizedName = $result.Json.normalized_name
-            Version        = $result.Json.version
-            TemplateName   = $template.Name
-            ETag           = $result.ETag
-            Attributes     = @($result.Json.attributes)
-            Versions       = $versions
-        }
-        [void] $Tenant.Shapes.Add($shape)
-
-        $revisionCount = 0
-        if ($i -lt 3 -and $revisionBudget -gt 0)
+        for ($publicVersion = 1; $publicVersion -le $publicVersions; $publicVersion++)
         {
-            $revisionCount = [int] [Math]::Min(2, $revisionBudget)
-        }
-        for ($r = 0; $r -lt $revisionCount; $r++)
-        {
-            $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name -Revision ($r + 1)
-            $revised = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape revise" -Method PUT `
-                -Route ("/shapes/{0}" -f $shape.Id) -Body $body -AllowStatus @(409, 422)
-            if (-not $revised.Ok) { throw "Shape revise failed for '$name' with status $($revised.Status)." }
+            $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name -PublicVersion $publicVersion
+            $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape" -Method POST `
+                -Route "/shapes/" -Body $body -AllowStatus @(409, 422)
+            if (-not $result.Ok) { throw "Shape create failed for '$name' v$publicVersion with status $($result.Status)." }
 
-            $revisedVersion = [pscustomobject]@{
-                Id         = $revised.Json.version_id
-                StableId   = $revised.Json.id
-                Version    = $revised.Json.version
-                Name       = $name
-                TemplateName = $template.Name
-                Attributes = @($revised.Json.attributes)
-                ETag       = $revised.ETag
+            $created = [pscustomobject]@{
+                # `id` names the Shape in every route and body; `version_id` only names one edit of it.
+                Id            = $result.Json.id
+                VersionId     = $result.Json.version_id
+                PublicVersion = $result.Json.public_version
+                Name          = $name
+                TemplateName  = $template.Name
+                Attributes    = @($result.Json.attributes)
+                ETag          = $result.ETag
             }
-            [void] $versions.Add($revisedVersion)
-            [void] $Tenant.ShapeVersions.Add($revisedVersion)
-            $shape.Id = $revised.Json.version_id
-            $shape.Version = $revised.Json.version
-            $shape.ETag = $revised.ETag
-            $shape.Attributes = @($revised.Json.attributes)
-            $revisionBudget--
+            [void] $versions.Add($created)
+            [void] $Tenant.ShapeVersions.Add($created)
+
+            if ($i -eq 0 -and $publicVersion -eq 1) { Edit-SeedShape -Tenant $Tenant -Shape $created -Body $body }
         }
+        [void] $Tenant.Shapes.Add([pscustomobject]@{
+            Name = $name; TemplateName = $template.Name; Versions = $versions
+        })
     }
 
     if ($Tenant.ShapeVersions.Count -ne $targetVersionCount)
     {
-        throw ("Tenant '{0}' created {1}/{2} persisted Shape versions." -f `
+        throw ("Tenant '{0}' created {1}/{2} Shapes." -f `
             $Tenant.Key, $Tenant.ShapeVersions.Count, $targetVersionCount)
     }
+}
+
+function Edit-SeedShape
+{
+    # Gives one Shape per tenant a history. Its id stays, its version_id changes.
+    param($Tenant, $Shape, $Body)
+
+    $edit = [ordered]@{}
+    foreach ($key in $Body.Keys) { $edit[$key] = $Body[$key] }
+    $edit["description"] = "{0} (rivista)" -f $Body.description
+    $edit["status"] = "ENABLED"
+    $edited = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape edit" -Method PATCH `
+        -Route ("/shapes/{0}" -f $Shape.Id) -Body $edit -Header @{ "If-Match" = $Shape.ETag }
+    if (-not $edited.Ok -or $edited.Json.id -ne $Shape.Id -or $edited.Json.version_id -eq $Shape.VersionId)
+    {
+        throw "Shape edit of '$($Shape.Name)' did not keep the id and add a version."
+    }
+    $Shape.VersionId = $edited.Json.version_id
+    $Shape.ETag = $edited.ETag
 }
 
 function Add-SeedIdentities
@@ -1003,7 +992,7 @@ function Invoke-SeedPhaseTenantGraph
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
-        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} shape-versions {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
+        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} shapes {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
             $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.AttributeDefinitions.Count, `
             $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
             $tenant.Groups.Count, $tenant.CapHits.Count)
@@ -1393,14 +1382,14 @@ function Add-SeedShapeShares
         $grantee = $Tenants[$fixture.Grantee]
         if ($owner.ShapeVersions.Count -eq 0)
         {
-            throw "Shape-share owner '$($fixture.Owner)' has no exact Shape versions."
+            throw "Shape-share owner '$($fixture.Owner)' has no Shapes."
         }
 
         $ordinal = [int] $fixture.VersionOrdinal
         if ($ordinal -lt 0) { $ordinal = $owner.ShapeVersions.Count - 1 }
         if ($ordinal -lt 0 -or $ordinal -ge $owner.ShapeVersions.Count)
         {
-            throw ("Shape-share ordinal {0} is outside owner '{1}' version inventory {2}." -f `
+            throw ("Shape-share ordinal {0} is outside owner '{1}' inventory of {2} Shapes." -f `
                 $fixture.VersionOrdinal, $fixture.Owner, $owner.ShapeVersions.Count)
         }
         $shapeVersion = $owner.ShapeVersions[$ordinal]
@@ -1418,8 +1407,8 @@ function Add-SeedShapeShares
             [void] $records.Add([pscustomobject]@{
                 Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
                 OwnerKey = $owner.Key; GranteeKey = $grantee.Key
-                ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
-                ShapeVersion = $shapeVersion.Version; Status = "REJECTED_SELF_SHARE"
+                ShapeId = $shapeVersion.Id
+                ShapeVersion = $shapeVersion.PublicVersion; Status = "REJECTED_SELF_SHARE"
                 ExpectedConflict = $true; ETag = $null
             })
             continue
@@ -1448,14 +1437,14 @@ function Add-SeedShapeShares
         $record = [pscustomobject]@{
             Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
             OwnerKey = $owner.Key; GranteeKey = $grantee.Key
-            ShapeVersionId = $shapeVersion.Id; ShapeStableId = $shapeVersion.StableId
-            ShapeVersion = $shapeVersion.Version; Status = $status
+            ShapeId = $shapeVersion.Id
+            ShapeVersion = $shapeVersion.PublicVersion; Status = $status
             ExpectedConflict = $false; ETag = $current.ETag
         }
         [void] $owner.ShapeShares.Add($record)
         [void] $records.Add($record)
         Write-SeedStep ("shape {0} v{1} {2} -> {3} ({4})" -f `
-            $shapeVersion.Name, $shapeVersion.Version, $fixture.Owner, $fixture.Grantee, $status)
+            $shapeVersion.Name, $shapeVersion.PublicVersion, $fixture.Owner, $fixture.Grantee, $status)
     }
     return $records
 }
@@ -1468,7 +1457,7 @@ function Invoke-SeedPhaseCrossTenant
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 5/9 - exact Shape shares, identity shares, foreign grants and party groups"
+    Write-SeedPhase "Phase 5/9 - Shape shares, identity shares, foreign grants and party groups"
     $random = New-SeedRandom ($Seed + 977)
     $records = New-Object System.Collections.ArrayList
 
@@ -1706,7 +1695,7 @@ function New-SeedDocumentAttributes
     if (-not $snapshotKeys.ContainsKey("purpose") -or
         -not $snapshotKeys.ContainsKey("document_no"))
     {
-        throw "Exact Shape version '$($ShapeVersion.Id)' lacks the required seed attribute snapshot."
+        throw "Shape '$($ShapeVersion.Id)' lacks the required seed attribute snapshot."
     }
 
     # Keys are inserted in frozen ASCII order. `document_no` is deliberately absent: its value is
@@ -1746,7 +1735,7 @@ function Invoke-SeedDocumentChunk
     $random = New-SeedRandom ($Seed + 4231 + $Tenant.Key.GetHashCode() + ($StartOrdinal * 7919))
     if ($Tenant.ShapeVersions.Count -eq 0 -and $Count -gt 0)
     {
-        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an owned exact Shape version."
+        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an own Shape."
     }
     $recipientPool = New-Object System.Collections.ArrayList
     $weights = $Dataset.TrafficWeights[$Tenant.Key]
@@ -1817,7 +1806,7 @@ function Invoke-SeedDocumentChunk
         $body = [ordered]@{
             recipients         = $recipients.ToArray()
             cc                 = $cc.ToArray()
-            shape_version_id   = $shapeVersion.Id
+            shape_id           = $shapeVersion.Id
             attributes         = (New-SeedDocumentAttributes -ShapeVersion $shapeVersion -Ordinal $ordinal)
             data               = $data
             # Volume fixtures must persist. Strict guarantees intentionally reject unresolved
@@ -2017,7 +2006,7 @@ function Add-SeedPovs
             from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
             to_datetime   = (Get-SeedIsoNow -AddMonths 12)
             partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
-            shape_version_id = $type
+            shape_id      = $type
             filter        = (New-SeedPovFilter -Template $template)
         }
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
@@ -2025,7 +2014,7 @@ function Add-SeedPovs
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
         [void] $Tenant.Povs.Add([pscustomobject]@{
             Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
-            ShapeVersionId = $type
+            ShapeId = $type
             Filter = $body.filter
         })
     }
@@ -2409,8 +2398,8 @@ function Export-SeedManifest
             shape_versions = @($tenant.ShapeVersions | ForEach-Object {
                 [ordered]@{
                     id = $_.Id
-                    stable_id = $_.StableId
-                    version = $_.Version
+                    version_id = $_.VersionId
+                    public_version = $_.PublicVersion
                     name = $_.Name
                     template = $_.TemplateName
                 }

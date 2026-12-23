@@ -54,7 +54,7 @@ $script:SeedServiceIdentityNames = @(
 $script:SeedRoleCatalog = @(
     @{ Name = "Billing Operator";           Description = "Emette e consulta documenti di fatturazione.";        Allow = @("DOC_SEND", "DOC_READ", "ALIAS_READ", "SHAPE_READ") },
     @{ Name = "AP Clerk (read-only)";       Description = "Sola lettura sul ciclo passivo.";                     Allow = @("DOC_READ", "ALIAS_READ", "IDENTITY_READ") },
-    @{ Name = "EDI Integrator";             Description = "Integrazione EDI e gestione shape.";                  Allow = @("DOC_SEND", "DOC_READ", "SHAPE_READ", "SHAPE_CREATE", "ALIAS_READ") },
+    @{ Name = "EDI Integrator";             Description = "Integrazione EDI e gestione shape.";                  Allow = @("DOC_SEND", "DOC_READ", "SHAPE_READ", "SHAPE_CREATE", "SHAPE_UPDATE", "ALIAS_READ") },
     @{ Name = "Compliance Auditor";         Description = "Accesso storico completo, nessuna scrittura.";        Allow = @("DOC_READ", "IDENTITY_READ", "IDENTITY_HISTORY", "ROLE_READ", "ROLE_HISTORY", "ALIAS_READ", "ALIAS_HISTORY", "GROUP_READ", "GROUP_HISTORY", "POV_READ", "POV_HISTORY") },
     @{ Name = "Warehouse Dispatcher";       Description = "Spedizioni e DDT dal magazzino.";                     Allow = @("DOC_SEND", "DOC_READ", "GROUP_READ") },
     @{ Name = "Customs Broker";             Description = "Pratiche doganali e gruppi di controparti.";          Allow = @("DOC_SEND", "DOC_READ", "ALIAS_READ", "GROUP_READ", "POV_READ") },
@@ -64,7 +64,7 @@ $script:SeedRoleCatalog = @(
     @{ Name = "Tenant Admin (delegato)";    Description = "Amministrazione delegata senza invio documenti.";     Allow = @("IDENTITY_CREATE", "IDENTITY_READ", "IDENTITY_UPDATE", "ROLE_CREATE", "ROLE_READ", "ROLE_UPDATE", "IDENTITY_ROLE_CREATE", "IDENTITY_ROLE_READ", "TENANT_SETTINGS_READ", "TENANT_SETTINGS_UPDATE") }
 )
 
-# A POV reads one exact Shape version. New-SeedPovs picks it per tenant: an owned version for SENDER,
+# A POV reads one Shape. New-SeedPovs picks it per tenant: an owned version for SENDER,
 # one the tenant really received for RECIPIENT and CC.
 $script:SeedPovCatalog = @(
     @{ Name = "Inbox - tutti";                   Description = "Documenti ricevuti con lo scopo risolto.";            TenantRole = "RECIPIENT"; Months = 36; AttributeKey = "purpose"; AttributeOp = "exists" },
@@ -79,8 +79,8 @@ $script:SeedPovCatalog = @(
     @{ Name = "Audit con commento nullo";        Description = "Documenti di audit con commento nullo.";             TenantRole = "RECIPIENT"; Months = 24; AttributeKey = "comment"; AttributeOp = "is_null" }
 )
 
-# Current tenant configuration used only while creating future Shape versions. Each tenant uses
-# zero, one, or both definitions; Shape create/revise binds the complete selected catalog and
+# Current tenant configuration used only while creating future Shapes. Each tenant uses
+# zero, one, or both definitions; Shape create binds the complete selected catalog and
 # snapshots it, so later catalog changes cannot alter an existing exact version.
 $script:SeedTenantAttributeDefinitionCatalog = @(
     [ordered]@{
@@ -426,7 +426,7 @@ function Get-SeedDataset
         @{ Owner = "verona";   Grantee = "ferrari"; Subject = "admin";   Grant = $false; OwnerStatus = "DISABLED"; GranteeStatus = "ENABLED" }
     )
 
-    # Exact Shape-version relationships. Ordinal -1 selects the owner's newest retained version;
+    # Shape share relationships. Ordinal -1 selects the owner's newest retained version;
     # all other ordinals address the deterministic creation/revision order directly.
     $shapeShares = @(
         @{ Owner = "aurora";    Grantee = "lumen";   VersionOrdinal = 0;  Status = "ENABLED" },

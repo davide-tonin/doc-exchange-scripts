@@ -193,14 +193,14 @@ SELECT CONCAT_WS('|',
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'de_schema'
           AND table_name = 'shape'
-          AND column_name = 'attributes'
+          AND column_name = 'contract_sha256'
     ),
     (
-        SELECT COUNT(*) = 2
+        SELECT COUNT(*) = 3
         FROM information_schema.columns
         WHERE table_schema = 'de_schema'
           AND table_name = 'document'
-          AND column_name IN ('shape_version_id', 'attributes')
+          AND column_name IN ('shape_sid', 'shape_version_id', 'attributes')
     ),
     EXISTS (
         SELECT 1 FROM information_schema.tables
@@ -217,7 +217,7 @@ SELECT CONCAT_WS('|',
         FROM information_schema.columns
         WHERE table_schema = 'de_schema'
           AND table_name IN ('pov', 'trace')
-          AND column_name = 'shape_vid'
+          AND column_name = 'shape_sid'
     ),
     TO_REGCLASS('de_schema.stream') IS NOT NULL
         AND TO_REGCLASS('de_schema.identity_stream') IS NOT NULL
@@ -230,7 +230,7 @@ if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
         "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
         "clean/migrate rebuilds exact V001..V083 with identity credential expiry, hashed DOMAIN " +
-        "verification, tenant attribute definitions, immutable Shape snapshots, exact Document " +
+        "verification, tenant attribute definitions, editable Shapes, Document " +
         "Shape ids/attributes, explicit Shape shares, document routing, typed POVs, and Streams before the service or UI reads the database.")
 }
 Write-SeedStep "Published database contract V001..V083 with credential expiry, DOMAIN verification, and feature schema is exact"
