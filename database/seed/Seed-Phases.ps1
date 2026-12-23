@@ -2288,7 +2288,7 @@ function Invoke-SeedPhaseReads
         {
             $povId = [Uri]::EscapeDataString([string] $pov.Id)
             $probe = Invoke-SeedTenantApi -Tenant $tenant -Context "seeded pov queue probe" `
-                -Method GET -Route ("/documents/?pov={0}&advance_cursor=false" -f $povId)
+                -Method GET -Route ("/documents/pov?id={0}&advance_cursor=false" -f $povId)
             if ($null -eq $probe.Json -or -not $probe.Json.PSObject.Properties["pov_id"] -or
                 [string] $probe.Json.pov_id -ne [string] $pov.Id)
             {
@@ -2298,7 +2298,7 @@ function Invoke-SeedPhaseReads
         foreach ($stream in @($tenant.Streams))
         {
             $probe = Invoke-SeedTenantApi -Tenant $tenant -Context "seeded stream probe" -Method GET `
-                -Route ("/documents/stream?stream={0}&advance_cursor=false" -f [Uri]::EscapeDataString([string] $stream.Id))
+                -Route ("/documents/stream?id={0}&advance_cursor=false" -f [Uri]::EscapeDataString([string] $stream.Id))
             if ($null -eq $probe.Json -or [string] $probe.Json.stream_id -ne [string] $stream.Id)
             {
                 throw "Stream probe for tenant '$key' did not preserve Stream id '$($stream.Id)'."
@@ -2318,7 +2318,7 @@ function Invoke-SeedPhaseReads
         for ($page = 0; $page -lt $pageLimit; $page++)
         {
             $result = Invoke-SeedTenantApi -Tenant $tenant -Context "document read" -Method GET `
-                -Route ("/documents/?advance_cursor={0}" -f $advance)
+                -Route ("/documents/pov?advance_cursor={0}" -f $advance)
             $pages++
 
             $payload = $result.Json

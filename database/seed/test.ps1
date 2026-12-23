@@ -428,7 +428,7 @@ function Invoke-SeedTenantApi
         [void] $script:povDefaults.Add("$($Matches[1])|$($Matches[2])")
         return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{} }
     }
-    if ($Method -eq "GET" -and $Route -match '^/documents/\?pov=([^&]+)&advance_cursor=false$')
+    if ($Method -eq "GET" -and $Route -match '^/documents/pov\?id=([^&]+)&advance_cursor=false$')
     {
         $povId = [Uri]::UnescapeDataString($Matches[1])
         [void] $script:queueReadRequests.Add($Route)
@@ -437,7 +437,7 @@ function Invoke-SeedTenantApi
             Json = [pscustomobject]@{ pov_id = $povId; has_more = $false }
         }
     }
-    if ($Method -eq "GET" -and $Route -match '^/documents/\?advance_cursor=(true|false)$')
+    if ($Method -eq "GET" -and $Route -match '^/documents/pov\?advance_cursor=(true|false)$')
     {
         [void] $script:queueReadRequests.Add($Route)
         return [pscustomobject]@{
@@ -472,7 +472,7 @@ function Invoke-SeedTenantApi
         [void] $script:streamGrants.Add("$($Matches[1])|$($Matches[2])")
         return [pscustomobject]@{ Ok = $true; Status = 200; ETag = '"grant"'; Json = [pscustomobject]@{} }
     }
-    if ($Method -eq "GET" -and $Route -match '^/documents/stream\?(?:stream=([^&]+)&)?advance_cursor=(?:true|false)$')
+    if ($Method -eq "GET" -and $Route -match '^/documents/stream\?(?:id=([^&]+)&)?advance_cursor=(?:true|false)$')
     {
         $streamId = if ($Matches[1]) { [Uri]::UnescapeDataString($Matches[1]) } else { $Tenant.DefaultStreamId }
         [void] $script:queueReadRequests.Add($Route)
@@ -913,9 +913,9 @@ if ($povJson -match '"field":"(doc_shape|doc_subject)"' -or $povJson -match '"su
 $script:queueReadRequests.Clear()
 Invoke-SeedPhaseReads -Tenants ([ordered]@{ feature = $featureTenant }) `
     -Password "local-test-password" -MaxPagesPerPov 1
-$customQueueProbes = @($script:queueReadRequests | Where-Object { $_ -like "*/?pov=*" })
+$customQueueProbes = @($script:queueReadRequests | Where-Object { $_ -like "*/pov?id=*" })
 if ($customQueueProbes.Count -ne $featureTenant.Povs.Count -or
-    @($script:queueReadRequests | Where-Object { $_ -like "*/stream?stream=*" }).Count -ne 3 -or
+    @($script:queueReadRequests | Where-Object { $_ -like "*/stream?id=*" }).Count -ne 3 -or
     $script:queueReadRequests.Count -ne ($featureTenant.Povs.Count + 3 + 2))
 {
     throw "Queue phase did not evaluate every custom V2 POV and Stream plus both default assignments."
