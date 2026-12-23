@@ -426,7 +426,7 @@ function Invoke-SeedTenantApi
         [void] $script:povDefaults.Add("$($Matches[1])|$($Matches[2])")
         return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{} }
     }
-    if ($Method -eq "GET" -and $Route -match '^/documents/\?pov=([^&]+)&advance_cursor=false&direction=FORWARD$')
+    if ($Method -eq "GET" -and $Route -match '^/documents/\?pov=([^&]+)&advance_cursor=false$')
     {
         $povId = [Uri]::UnescapeDataString($Matches[1])
         [void] $script:queueReadRequests.Add($Route)
@@ -435,7 +435,7 @@ function Invoke-SeedTenantApi
             Json = [pscustomobject]@{ pov_id = $povId; has_more = $false }
         }
     }
-    if ($Method -eq "GET" -and $Route -match '^/documents/\?advance_cursor=(true|false)&direction=FORWARD$')
+    if ($Method -eq "GET" -and $Route -match '^/documents/\?advance_cursor=(true|false)$')
     {
         [void] $script:queueReadRequests.Add($Route)
         return [pscustomobject]@{
