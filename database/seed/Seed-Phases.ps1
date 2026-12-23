@@ -206,12 +206,15 @@ function Invoke-SeedPhaseTenants
             DocsRoleId      = $body.docs_role_id
             # Bootstrap creates no POV. Add-SeedPovGrants sets the admin default.
             DefaultPovId    = $null
+            # Bootstrap creates Inbox, Sent and Copied to you, with Inbox as the admin default.
+            DefaultStreamId = $null
             ReceivedTypes   = @{ RECIPIENT = @{}; CC = @{} }
             AccessToken     = $null
             Aliases         = New-Object System.Collections.ArrayList
             PublishedAddresses = New-Object System.Collections.ArrayList
             Roles           = New-Object System.Collections.ArrayList
             Povs            = New-Object System.Collections.ArrayList
+            Streams         = New-Object System.Collections.ArrayList
             AttributeDefinitions = New-Object System.Collections.ArrayList
             Shapes          = New-Object System.Collections.ArrayList
             ShapeVersions   = New-Object System.Collections.ArrayList
@@ -1542,7 +1545,7 @@ function Invoke-SeedPhaseCrossTenant
         [void] $records.Add([pscustomobject]@{
             Kind = "IDENTITY"
             Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
-            Identity = $subjectName; Role = $grantedRole; Pov = $null
+            Identity = $subjectName; Role = $grantedRole; Pov = $null; Stream = $null
             IdentityId = $subjectId; GranteeKey = $grantee.Key; Grant = [bool] $share.Grant
             OwnerStatus = $share.OwnerStatus
         })
@@ -2068,9 +2071,46 @@ function Add-SeedPovGrants
     }
 }
 
+# The three Streams of a new tenant start at its creation. The documents are backdated later, so the
+# windows are opened to the past, through the same PATCH that an admin uses.
+function Add-SeedStreams
+{
+    param($Tenant)
+
+    $listed = Invoke-SeedTenantApi -Tenant $Tenant -Context "streams" -Method GET -Route "/streams/"
+    foreach ($item in @($listed.Json.items))
+    {
+        $current = Invoke-SeedTenantApi -Tenant $Tenant -Context "stream" -Method GET -Route ("/streams/{0}" -f $item.id)
+        $stream = $current.Json
+        Invoke-SeedTenantApi -Tenant $Tenant -Context "stream window" -Method PATCH -Route ("/streams/{0}" -f $stream.id) `
+            -Body @{
+                display_name  = $stream.display_name
+                description   = $stream.description
+                from_datetime = (Get-SeedIsoNow -AddMonths -12)
+                to_datetime   = $stream.to_datetime
+                partition_id  = $stream.partition_id
+                starts        = @()
+            } -Header @{ "If-Match" = $current.ETag } | Out-Null
+        [void] $Tenant.Streams.Add([pscustomobject]@{ Id = $stream.id; Name = $stream.display_name })
+        if ($stream.display_name -eq "Inbox") { $Tenant.DefaultStreamId = $stream.id }
+    }
+    if ($Tenant.Streams.Count -ne 3 -or $null -eq $Tenant.DefaultStreamId)
+    {
+        throw "Tenant '$($Tenant.Key)' does not have its three starting Streams."
+    }
+
+    # Up to five more own consumers of the Inbox.
+    foreach ($identity in @($Tenant.Identities | Select-Object -First 5))
+    {
+        Invoke-SeedTenantApi -Tenant $Tenant -Context "identity stream" -Method PUT `
+            -Route ("/identities/{0}/streams/{1}" -f $identity.Id, $Tenant.DefaultStreamId) `
+            -Body @{} -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 422, 428) | Out-Null
+    }
+}
+
 <#
 .SYNOPSIS
-Creates the typed POVs, their grants and the admin defaults.
+Creates the typed POVs, opens the Streams, and creates the grants of both.
 
 .DESCRIPTION
 A POV needs access to its document type. A tenant gains access to a received type with its first
@@ -2083,21 +2123,26 @@ function Invoke-SeedPhasePovs
         [Parameter(Mandatory = $true)] $ShareRecords
     )
 
-    Write-SeedPhase "Phase 7/9 - typed POVs, defaults and grants"
+    Write-SeedPhase "Phase 7/9 - typed POVs, Streams, defaults and grants"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
         Add-SeedPovs -Tenant $tenant
         Add-SeedPovGrants -Tenant $tenant
+        Add-SeedStreams -Tenant $tenant
         Write-SeedStep ("{0,-10} povs {1,-4} received types {2}" -f $key, $tenant.Povs.Count, `
             $tenant.ReceivedTypes.RECIPIENT.Count)
     }
 
-    # Foreign identities get a POV of the tenant that they were shared into.
+    # Foreign identities get the Inbox and a POV of the tenant that they were shared into.
     $index = 0
     foreach ($record in @($ShareRecords | Where-Object { $_.Kind -eq "IDENTITY" -and $_.Grant }))
     {
         $grantee = $Tenants[$record.GranteeKey]
+        $result = Invoke-SeedTenantApi -Tenant $grantee -Context "foreign stream grant" -Method PUT `
+            -Route ("/identities/{0}/streams/{1}" -f $record.IdentityId, $grantee.DefaultStreamId) -Body @{} `
+            -Header @{ "If-None-Match" = "*" } -AllowStatus @(403, 409, 412, 422, 428)
+        if ($result.Ok) { $record.Stream = "Inbox" }
         $povs = @($grantee.Povs)
         if ($povs.Count -eq 0) { continue }
         $pov = $povs[$index % $povs.Count]
@@ -2210,7 +2255,7 @@ COMMIT;
 
 <#
 .SYNOPSIS
-Reads inboxes so queue_cursor rows end up genuinely mixed.
+Reads inboxes so queue_cursor and stream_cursor rows end up genuinely mixed.
 
 .DESCRIPTION
 Some identities are left fully caught up, some with a backlog, some having never read at all —
@@ -2250,6 +2295,15 @@ function Invoke-SeedPhaseReads
                 throw "Queue probe for tenant '$key' did not preserve POV id '$($pov.Id)'."
             }
         }
+        foreach ($stream in @($tenant.Streams))
+        {
+            $probe = Invoke-SeedTenantApi -Tenant $tenant -Context "seeded stream probe" -Method GET `
+                -Route ("/documents/stream?stream={0}&advance_cursor=false" -f [Uri]::EscapeDataString([string] $stream.Id))
+            if ($null -eq $probe.Json -or [string] $probe.Json.stream_id -ne [string] $stream.Id)
+            {
+                throw "Stream probe for tenant '$key' did not preserve Stream id '$($stream.Id)'."
+            }
+        }
         # The high-volume tenants exercise different amounts of genuine cursor movement. Other
         # readable tenants only peek, while the every-third set above remains completely untouched.
         # There is no client cursor query parameter on this endpoint.
@@ -2272,6 +2326,14 @@ function Invoke-SeedPhaseReads
             $hasMore = $false
             if ($payload.PSObject.Properties["has_more"]) { $hasMore = [bool] $payload.has_more }
             if (-not $hasMore) { break }
+        }
+        # The default Stream moves by the same number of pages and keeps its own position.
+        for ($page = 0; $page -lt $pageLimit; $page++)
+        {
+            $result = Invoke-SeedTenantApi -Tenant $tenant -Context "stream read" -Method GET `
+                -Route ("/documents/stream?advance_cursor={0}" -f $advance)
+            $pages++
+            if ($null -eq $result.Json -or -not [bool] $result.Json.has_more) { break }
         }
         Write-SeedStep ("{0,-10} read {1} pages (advance={2})" -f $key, $pages, $advance)
     }
@@ -2305,11 +2367,13 @@ function Export-SeedManifest
             canonical_alias = $tenant.CanonicalAlias
             admin_login     = @{ email = $tenant.Email; password = $Password }
             default_pov_id  = $tenant.DefaultPovId
+            default_stream_id = $tenant.DefaultStreamId
             admin_role_id   = $tenant.AdminRoleId
             counts          = [ordered]@{
                 aliases = $tenant.Aliases.Count + 1
                 roles = $tenant.Roles.Count + 2
                 povs = $tenant.Povs.Count
+                streams = $tenant.Streams.Count
                 shapes = $tenant.ShapeVersions.Count
                 shape_lineages = $tenant.Shapes.Count
                 tenant_attribute_definitions = $tenant.AttributeDefinitions.Count

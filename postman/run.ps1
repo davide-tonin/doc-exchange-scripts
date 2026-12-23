@@ -80,6 +80,7 @@ function Select-PrimaryPlaygroundTenant {
     Set-EnvironmentValue "tenant_password" (Get-EnvironmentValue "primary_password") "secret"
     Set-EnvironmentValue "tenant_access_token" (Get-EnvironmentValue "primary_access_token") "secret"
     Set-EnvironmentValue "tenant_pov_id" (Get-EnvironmentValue "primary_pov_id")
+    Set-EnvironmentValue "tenant_stream_id" (Get-EnvironmentValue "primary_stream_id")
     Set-EnvironmentValue "tenant_admin_role_id" (Get-EnvironmentValue "primary_admin_role_id")
 }
 

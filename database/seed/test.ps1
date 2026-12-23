@@ -179,7 +179,7 @@ foreach ($scale in @("Fast", "Full"))
 
 $entryPointText = Get-Content -LiteralPath $entryPoint -Raw -Encoding UTF8
 foreach ($required in @(
-    "ARRAY(SELECT generate_series(1, 71))",
+    "ARRAY(SELECT generate_series(1, 83))",
     "credential_expires_at",
     "ck__identity__credential_expiry_shape",
     "timestamp with time zone",
@@ -217,6 +217,8 @@ $script:povSequence = 0
 $script:povGrants = New-Object System.Collections.ArrayList
 $script:povDefaults = New-Object System.Collections.ArrayList
 $script:povRequests = New-Object System.Collections.ArrayList
+$script:streamGrants = New-Object System.Collections.ArrayList
+$script:streamPatches = New-Object System.Collections.ArrayList
 $script:queueReadRequests = New-Object System.Collections.ArrayList
 function Assert-SeedApiKeyCredential
 {
@@ -443,6 +445,39 @@ function Invoke-SeedTenantApi
             Json = [pscustomobject]@{ pov_id = $Tenant.DefaultPovId; has_more = $false }
         }
     }
+    if ($Method -eq "GET" -and $Route -eq "/streams/")
+    {
+        return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{
+            items = @("Copied to you", "Inbox", "Sent") | ForEach-Object { [pscustomobject]@{ id = "stream-$_" } }
+        } }
+    }
+    if ($Method -eq "GET" -and $Route -match '^/streams/stream-(.+)$')
+    {
+        return [pscustomobject]@{ Ok = $true; Status = 200; ETag = '"stream"'; Json = [pscustomobject]@{
+            id = "stream-$($Matches[1])"; display_name = $Matches[1]; description = "fixture"
+            to_datetime = "9999-01-01T00:00:00Z"; partition_id = "partition-$($Matches[1])"
+        } }
+    }
+    if ($Method -eq "PATCH" -and $Route -match '^/streams/(stream-.+)$')
+    {
+        if ($Header["If-Match"] -ne '"stream"' -or -not $Body.partition_id -or $null -eq $Body.starts)
+        {
+            throw "Stream PATCH must use the current ETag, keep the partition and send starts"
+        }
+        [void] $script:streamPatches.Add($Matches[1])
+        return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{} }
+    }
+    if ($Method -eq "PUT" -and $Route -match '^/identities/([^/]+)/streams/([^/]+)$')
+    {
+        [void] $script:streamGrants.Add("$($Matches[1])|$($Matches[2])")
+        return [pscustomobject]@{ Ok = $true; Status = 200; ETag = '"grant"'; Json = [pscustomobject]@{} }
+    }
+    if ($Method -eq "GET" -and $Route -match '^/documents/stream\?(?:stream=([^&]+)&)?advance_cursor=(?:true|false)$')
+    {
+        $streamId = if ($Matches[1]) { [Uri]::UnescapeDataString($Matches[1]) } else { $Tenant.DefaultStreamId }
+        [void] $script:queueReadRequests.Add($Route)
+        return [pscustomobject]@{ Ok = $true; Status = 200; Json = [pscustomobject]@{ stream_id = $streamId; has_more = $false } }
+    }
     if ($Route -like "*:setCredentials")
     {
         return [pscustomobject]@{ Ok = $true; Json = [pscustomobject]@{} }
@@ -561,6 +596,7 @@ function New-FeatureSeedTenant
         DocsRoleId = "$Key-docs-role"
         CanonicalAlias = "$Key`:canonical"
         DefaultPovId = $null
+        DefaultStreamId = $null
         ReceivedTypes = @{ RECIPIENT = @{}; CC = @{} }
         Definition = [ordered]@{
             TenantAttributeDefinitions = $DefinitionCount
@@ -569,6 +605,7 @@ function New-FeatureSeedTenant
         }
         AttributeDefinitions = New-Object System.Collections.ArrayList
         Povs = New-Object System.Collections.ArrayList
+        Streams = New-Object System.Collections.ArrayList
         Roles = New-Object System.Collections.ArrayList
         Identities = New-Object System.Collections.ArrayList
         Shapes = New-Object System.Collections.ArrayList
@@ -802,7 +839,7 @@ $featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count
 $featureTenant.ReceivedTypes.RECIPIENT["rare-received-type"] = 1
 $featureTenant.ReceivedTypes.RECIPIENT["busy-received-type"] = 9
 $shareRecord = [pscustomobject]@{
-    Kind = "IDENTITY"; IdentityId = "foreign-identity"; GranteeKey = "feature"; Grant = $true; Pov = $null
+    Kind = "IDENTITY"; IdentityId = "foreign-identity"; GranteeKey = "feature"; Grant = $true; Pov = $null; Stream = $null
 }
 Invoke-SeedPhasePovs -Tenants ([ordered]@{ feature = $featureTenant }) -ShareRecords @($shareRecord)
 $firstPov = $featureTenant.Povs[0].Id
@@ -811,6 +848,12 @@ if (($script:povDefaults -join ",") -ne "feature-admin|$firstPov" -or $featureTe
     $script:povGrants -notcontains "foreign-identity|$firstPov" -or $shareRecord.Pov -ne $featureTenant.Povs[0].Name)
 {
     throw "POV phase did not grant every POV, set one default, and grant the shared identity."
+}
+if ($featureTenant.DefaultStreamId -ne "stream-Inbox" -or $script:streamPatches.Count -ne 3 -or
+    $script:streamGrants -notcontains "foreign-identity|stream-Inbox" -or $shareRecord.Stream -ne "Inbox" -or
+    $script:streamGrants.Count -ne ([Math]::Min(5, $featureTenant.Identities.Count) + 1))
+{
+    throw "Stream phase did not open the three starting Streams and grant the Inbox to own and shared identities."
 }
 $emptyTenant = New-FeatureSeedTenant -Key "empty" -DefinitionCount 0 -ShapeVersionCount 0
 Add-SeedPovs -Tenant $emptyTenant
@@ -872,9 +915,10 @@ Invoke-SeedPhaseReads -Tenants ([ordered]@{ feature = $featureTenant }) `
     -Password "local-test-password" -MaxPagesPerPov 1
 $customQueueProbes = @($script:queueReadRequests | Where-Object { $_ -like "*/?pov=*" })
 if ($customQueueProbes.Count -ne $featureTenant.Povs.Count -or
-    $script:queueReadRequests.Count -ne ($featureTenant.Povs.Count + 1))
+    @($script:queueReadRequests | Where-Object { $_ -like "*/stream?stream=*" }).Count -ne 3 -or
+    $script:queueReadRequests.Count -ne ($featureTenant.Povs.Count + 3 + 2))
 {
-    throw "Queue phase did not evaluate every custom V2 POV plus the default assignment."
+    throw "Queue phase did not evaluate every custom V2 POV and Stream plus both default assignments."
 }
 
 $rotationTenant = [ordered]@{
@@ -959,12 +1003,12 @@ $tenant = [ordered]@{
     Key = "fixture"; DisplayName = "Fixture"; Type = "COMPANY"; TenantId = 1
     Email = "fixture@example.test"
     Definition = [ordered]@{ Note = "fixture" }
-    CanonicalAlias = "fixture"; DefaultPovId = "pov"; AdminRoleId = "role"
+    CanonicalAlias = "fixture"; DefaultPovId = "pov"; DefaultStreamId = "stream"; AdminRoleId = "role"
     Aliases = @([pscustomobject]@{
         Id = "domain-id"; Type = "DOMAIN"; Value = "requested.example.test"
         State = "REQUESTED"; RecordName = "_schemalane-challenge.requested.example.test"
         ChallengeExpiresAt = "2027-05-01T00:00:00Z"
-    }); Roles = @(); Povs = @(); Groups = @(); CapHits = @()
+    }); Roles = @(); Povs = @(); Streams = @(); Groups = @(); CapHits = @()
     Shapes = @($featureTenant.Shapes[0])
     ShapeVersions = @($featureTenant.ShapeVersions[0])
     ShapeShares = @($featureTenant.ShapeShares[0])
@@ -1027,4 +1071,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V071 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V083 schema and DOMAIN guards, zero-to-two tenant definitions, immutable Shape snapshots, exact 100-version accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."

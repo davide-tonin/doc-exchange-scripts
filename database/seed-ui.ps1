@@ -4,7 +4,7 @@ Fills the local QA database with a realistic, fully interlinked UI dataset.
 
 .DESCRIPTION
 Resets and migrates the local QA database, waits for a fresh QA process, then drives the real
-public API to build ten tenants with aliases, roles, POVs, shapes, identities, grants, groups,
+public API to build ten tenants with aliases, roles, POVs, Streams, shapes, identities, grants, groups,
 cross-tenant shares, party groups and several hundred documents — sized against the service's
 own caps and page sizes so the UI meets pagination, limit alerts, lifecycle badges and
 cross-tenant screens with actual data behind them.
@@ -27,7 +27,7 @@ revision produces the same graph.
 .PARAMETER SkipReset
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
-database must already expose the exact published V001..V071 inventory, identity credential-expiry,
+database must already expose the exact published V001..V083 inventory, identity credential-expiry,
 hashed DOMAIN-verification, and document-attribute/Shape-sharing contracts or the seed aborts.
 
 .EXAMPLE
@@ -164,7 +164,7 @@ WITH migration_contract AS (
         TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL AS verify_function
 )
 SELECT CONCAT_WS('|',
-    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 71)) FROM migration_contract), FALSE),
+    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 83)) FROM migration_contract), FALSE),
     NOT EXISTS (SELECT 1 FROM de_schema.flyway_schema_history WHERE success = FALSE),
     (SELECT COUNT(*) = 1 FROM column_contract),
     COALESCE((SELECT data_type = 'timestamp with time zone'
@@ -218,19 +218,22 @@ SELECT CONCAT_WS('|',
         WHERE table_schema = 'de_schema'
           AND table_name IN ('pov', 'trace')
           AND column_name = 'shape_vid'
-    )
+    ),
+    TO_REGCLASS('de_schema.stream') IS NOT NULL
+        AND TO_REGCLASS('de_schema.identity_stream') IS NOT NULL
+        AND TO_REGCLASS('de_schema.stream_cursor') IS NOT NULL
 );
 "@ | Out-String).Trim()
 
-if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
+if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
 {
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
-        "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
-        "clean/migrate rebuilds exact V001..V071 with identity credential expiry, hashed DOMAIN " +
+        "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
+        "clean/migrate rebuilds exact V001..V083 with identity credential expiry, hashed DOMAIN " +
         "verification, tenant attribute definitions, immutable Shape snapshots, exact Document " +
-        "Shape ids/attributes, explicit Shape shares, document routing, and typed POVs before the service or UI reads the database.")
+        "Shape ids/attributes, explicit Shape shares, document routing, typed POVs, and Streams before the service or UI reads the database.")
 }
-Write-SeedStep "Published database contract V001..V071 with credential expiry, DOMAIN verification, and feature schema is exact"
+Write-SeedStep "Published database contract V001..V083 with credential expiry, DOMAIN verification, and feature schema is exact"
 
 # --- Phases 1-9 ---------------------------------------------------------------------------------
 
@@ -281,6 +284,7 @@ if (-not $SkipPostmanEnvironment)
         Set-Value "primary_admin_identity_id" $primary.AdminIdentityId
         Set-Value "primary_admin_role_id" $primary.AdminRoleId
         Set-Value "primary_pov_id" $primary.DefaultPovId
+        Set-Value "primary_stream_id" $primary.DefaultStreamId
         Set-Value "primary_access_token" $primary.AccessToken "secret"
         Set-Value "peer_email" $peer.Email
         Set-Value "peer_password" $LoginPassword "secret"
@@ -290,6 +294,7 @@ if (-not $SkipPostmanEnvironment)
         Set-Value "peer_admin_identity_id" $peer.AdminIdentityId
         Set-Value "peer_admin_role_id" $peer.AdminRoleId
         Set-Value "peer_pov_id" $peer.DefaultPovId
+        Set-Value "peer_stream_id" $peer.DefaultStreamId
         Set-Value "peer_access_token" $peer.AccessToken "secret"
 
         [IO.File]::WriteAllText($environmentPath, ($document | ConvertTo-Json -Depth 100), [Text.UTF8Encoding]::new($false))

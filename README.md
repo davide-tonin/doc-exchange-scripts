@@ -50,7 +50,7 @@ All three documents currently enable case-insensitive enum intake
 `qa-db-reset.ps1` refuses to clean a target other than the exact local QA URL.
 
 `seed-ui.ps1` performs that clean reset and then fills the database with the full UI dataset
-through the real public API: ten interlinked tenants with aliases, roles, POVs, shapes,
+through the real public API: ten interlinked tenants with aliases, roles, POVs, Streams, shapes,
 identities, grants, groups, cross-tenant shares and party groups, plus ~690 backdated documents
 and mixed read cursors. Sized against the service's own caps and page sizes, so pagination, limit
 alerts, lifecycle badges and cross-tenant screens all have data behind them. No email is involved:
@@ -63,7 +63,7 @@ validated and discarded; it is never printed or written to the manifest. Publica
 seed-only migration-owner verification using the stored HMAC tag, expiry backdates the anchored
 RQ alias/challenge pair atomically while restoring FORCE RLS, and a cross-tenant duplicate POST
 must return exact `409 ALIAS_ALREADY_CLAIMED` without adding a row. The startup/`-SkipReset`
-catalog gate requires the exact V001..V071 schema and both DOMAIN functions.
+catalog gate requires the exact V001..V083 schema and both DOMAIN functions.
 
 Every login shares one password, `UiPlayground!2026` (`-LoginPassword` to change it), and the run
 writes `build\seed\seed-manifest.json` in the service repo with every id, login, achieved count,
