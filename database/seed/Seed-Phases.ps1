@@ -219,6 +219,7 @@ function Invoke-SeedPhaseTenants
             Shapes          = New-Object System.Collections.ArrayList
             ShapeVersions   = New-Object System.Collections.ArrayList
             ShapeShares     = New-Object System.Collections.ArrayList
+            Mappings        = New-Object System.Collections.ArrayList
             Identities      = New-Object System.Collections.ArrayList
             Groups          = New-Object System.Collections.ArrayList
             Credentialed    = New-Object System.Collections.ArrayList
@@ -1449,6 +1450,103 @@ function Add-SeedShapeShares
     return $records
 }
 
+function New-SeedMappingAttributes
+{
+    # Copies what the source always has, and leaves out an optional attribute that it does not send.
+    param($Source, $Target)
+
+    $sourceByKey = @{}
+    foreach ($attribute in @($Source.Attributes)) { $sourceByKey[[string] $attribute.key] = $attribute }
+
+    $attributes = [ordered]@{}
+    foreach ($attribute in @($Target.Attributes))
+    {
+        $key = [string] $attribute.key
+        if (-not $sourceByKey.ContainsKey($key)) { continue }
+        $copy = @{ attribute = $key }
+        if ($key -eq "purpose")
+        {
+            # A later public version of the source can have purposes that the target does not know.
+            $attributes[$key] = @{ try = $copy; else = @{ const = "STANDARD" } }
+        }
+        elseif ($attribute.required) { $attributes[$key] = $copy }
+        else { $attributes[$key] = @{ try = $copy; else = "OMIT" } }
+    }
+    return $attributes
+}
+
+function Add-SeedMapping
+{
+    param($Tenant, $Source, $Target, [string] $Description, $Body, [string] $OnRaise)
+
+    $request = [ordered]@{
+        source_shape_id = $Source.Id
+        target_shape_id = $Target.Id
+        description     = $Description
+        on_raise        = $(if ($OnRaise) { $OnRaise } else { $null })
+        body            = $Body
+        attributes      = New-SeedMappingAttributes -Source $Source -Target $Target
+    }
+    $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "mapping" -Method POST `
+        -Route "/mappings/" -Body $request -AllowStatus @(400, 404, 409)
+    if (-not $result.Ok) { throw "Mapping '$Description' of '$($Tenant.Key)' failed with status $($result.Status)." }
+    if ([bool] $result.Json.can_raise -ne [bool] $OnRaise)
+    {
+        throw "Mapping '$Description' of '$($Tenant.Key)' has an unexpected can_raise."
+    }
+    [void] $Tenant.Mappings.Add([ordered]@{
+        id = $result.Json.id; source_shape_id = $Source.Id; target_shape_id = $Target.Id
+        source_name = $Source.Name; target_name = $Target.Name; can_raise = [bool] $OnRaise
+    })
+}
+
+function Add-SeedMappings
+{
+    <#
+    Three kinds, so that the list shows each: a version upgrade that cannot fail, an order turned into a
+    confirmation that can raise, and the Shape of a partner turned into the own one.
+    #>
+    param($Tenants, $ShareRecords)
+
+    foreach ($key in $Tenants.Keys)
+    {
+        $tenant = $Tenants[$key]
+        foreach ($shape in @($tenant.Shapes | Where-Object { $_.Versions.Count -gt 1 }))
+        {
+            Add-SeedMapping -Tenant $tenant -Source $shape.Versions[0] -Target $shape.Versions[1] `
+                -Description ("{0}: da v1 a v2" -f $shape.Name) -Body @{ get = "" } -OnRaise ""
+        }
+
+        $order = $tenant.Shapes | Where-Object { $_.TemplateName -eq "Ordine di Acquisto" } | Select-Object -First 1
+        $reply = $tenant.Shapes | Where-Object { $_.TemplateName -eq "Conferma Ordine" } | Select-Object -First 1
+        if ($order -and $reply)
+        {
+            Add-SeedMapping -Tenant $tenant -Source $order.Versions[0] -Target $reply.Versions[0] `
+                -Description "Ordine confermato, solo con data di consegna" -OnRaise "REPORT" -Body @{ object = [ordered]@{
+                    ordine_riferimento = @{ get = "/numero_ordine" }
+                    stato              = @{ const = "ACCETTATO" }
+                    data_consegna      = @{ try = @{ get = "/consegna" }; else = "RAISE" }
+                } }
+        }
+    }
+
+    foreach ($record in @($ShareRecords | Where-Object { $_.Kind -eq "SHAPE" -and $_.Status -eq "ENABLED" }))
+    {
+        $source = $Tenants[$record.OwnerKey].ShapeVersions | Where-Object { $_.Id -eq $record.ShapeId } |
+            Select-Object -First 1
+        $grantee = $Tenants[$record.GranteeKey]
+        $target = $grantee.Shapes | Where-Object { $_.TemplateName -eq $source.TemplateName } | Select-Object -First 1
+        if (-not $target) { continue }
+        Add-SeedMapping -Tenant $grantee -Source $source -Target $target.Versions[0] `
+            -Description ("{0} di {1}" -f $source.Name, $record.Owner) -Body @{ get = "" } -OnRaise ""
+    }
+
+    foreach ($key in $Tenants.Keys)
+    {
+        Write-SeedStep ("{0,-10} mappings {1}" -f $key, $Tenants[$key].Mappings.Count)
+    }
+}
+
 function Invoke-SeedPhaseCrossTenant
 {
     param(
@@ -1465,6 +1563,8 @@ function Invoke-SeedPhaseCrossTenant
     {
         [void] $records.Add($record)
     }
+
+    Add-SeedMappings -Tenants $Tenants -ShareRecords @($records)
 
     foreach ($share in $Dataset.Shares)
     {
@@ -2367,6 +2467,7 @@ function Export-SeedManifest
                 shape_lineages = $tenant.Shapes.Count
                 tenant_attribute_definitions = $tenant.AttributeDefinitions.Count
                 shape_shares = $tenant.ShapeShares.Count
+                mappings = $tenant.Mappings.Count
                 identities = $tenant.Identities.Count + 1
                 groups = $tenant.Groups.Count
             }
@@ -2395,6 +2496,7 @@ function Export-SeedManifest
                     nullable = $_.Nullable
                 }
             })
+            mappings = @($tenant.Mappings)
             shape_versions = @($tenant.ShapeVersions | ForEach-Object {
                 [ordered]@{
                     id = $_.Id

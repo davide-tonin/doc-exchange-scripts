@@ -63,7 +63,7 @@ validated and discarded; it is never printed or written to the manifest. Publica
 seed-only migration-owner verification using the stored HMAC tag, expiry backdates the anchored
 RQ alias/challenge pair atomically while restoring FORCE RLS, and a cross-tenant duplicate POST
 must return exact `409 ALIAS_ALREADY_CLAIMED` without adding a row. The startup/`-SkipReset`
-catalog gate requires the exact V001..V083 schema and both DOMAIN functions.
+catalog gate requires the exact V001..V084 schema and both DOMAIN functions.
 
 Every login shares one password, `UiPlayground!2026` (`-LoginPassword` to change it), and the run
 writes `build\seed\seed-manifest.json` in the service repo with every id, login, achieved count,

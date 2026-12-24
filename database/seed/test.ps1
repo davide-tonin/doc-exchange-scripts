@@ -179,7 +179,7 @@ foreach ($scale in @("Fast", "Full"))
 
 $entryPointText = Get-Content -LiteralPath $entryPoint -Raw -Encoding UTF8
 foreach ($required in @(
-    "ARRAY(SELECT generate_series(1, 83))",
+    "ARRAY(SELECT generate_series(1, 84))",
     "credential_expires_at",
     "ck__identity__credential_expiry_shape",
     "timestamp with time zone",
@@ -213,6 +213,7 @@ $script:shapeRequests = New-Object System.Collections.ArrayList
 $script:shapeShareSequence = 0
 $script:shapeShareStates = @{}
 $script:shapeShareRequests = New-Object System.Collections.ArrayList
+$script:mappingRequests = New-Object System.Collections.ArrayList
 $script:povSequence = 0
 $script:povGrants = New-Object System.Collections.ArrayList
 $script:povDefaults = New-Object System.Collections.ArrayList
@@ -345,6 +346,17 @@ function Invoke-SeedTenantApi
         }
         $script:shapeVersionSequence++
         return New-MockedShapeResponse -Tenant $Tenant -Body $Body -ShapeId $shapeId -Method $Method -Route $Route -Status 200
+    }
+    if ($Method -eq "POST" -and $Route -eq "/mappings/")
+    {
+        [void] $script:mappingRequests.Add([pscustomobject]@{ Tenant = $Tenant.Key; Body = $Body })
+        return [pscustomobject]@{
+            Ok = $true; Status = 201; ETag = '"mapping-version"'
+            Json = [pscustomobject]@{
+                id = "mapping-$($script:mappingRequests.Count)"
+                can_raise = (ConvertTo-Json $Body -Depth 20).Contains('"RAISE"')
+            }
+        }
     }
     if ($Method -eq "PUT" -and $Route -match '^/shapes/([^/]+)/shares/([^/]+)$')
     {
@@ -604,6 +616,7 @@ function New-FeatureSeedTenant
         Shapes = New-Object System.Collections.ArrayList
         ShapeVersions = New-Object System.Collections.ArrayList
         ShapeShares = New-Object System.Collections.ArrayList
+        Mappings = New-Object System.Collections.ArrayList
         CapHits = New-Object System.Collections.ArrayList
     }
 }
@@ -728,6 +741,19 @@ $persistedExactIds = @($shapeShareRecords | Where-Object { -not $_.ExpectedConfl
 if (($persistedExactIds -join ",") -ne ($expectedExactIds -join ","))
 {
     throw "Shape shares did not use the Shape ids."
+}
+
+Add-SeedMappings -Tenants $shapeShareTenants -ShareRecords $shapeShareRecords
+$fromPartner = @($script:mappingRequests | Where-Object { $_.Tenant -eq "zero" })
+$raising = @($script:mappingRequests | Where-Object { $_.Body.on_raise })
+if ($featureTenant.Mappings.Count -ne 2 -or $capTenant.Mappings.Count -ne 4 -or
+    $fromPartner.Count -ne 1 -or
+    $fromPartner[0].Body.source_shape_id -ne $featureTenant.ShapeVersions[0].Id -or
+    $fromPartner[0].Body.target_shape_id -ne $zeroCatalogTenant.ShapeVersions[0].Id -or
+    $fromPartner[0].Body.attributes.Contains("region") -or
+    $raising.Count -ne 1 -or $raising[0].Body.on_raise -ne "REPORT")
+{
+    throw "Mappings do not cover a version upgrade, one that can raise and the Shape of a partner."
 }
 
 $featureTenant["AccessToken"] = "offline-token"
@@ -1007,6 +1033,7 @@ $tenant = [ordered]@{
     Shapes = @($featureTenant.Shapes[0])
     ShapeVersions = @($featureTenant.ShapeVersions[0])
     ShapeShares = @($featureTenant.ShapeShares[0])
+    Mappings = @($featureTenant.Mappings[0])
     AttributeDefinitions = @($featureTenant.AttributeDefinitions[0])
     PublishedAddresses = @(); Credentialed = @();
     Identities = @(
@@ -1053,6 +1080,8 @@ try
             $featureTenant.AttributeDefinitions[0].StableId -or
         $manifest.tenants[0].counts.shapes -ne 1 -or
         $manifest.tenants[0].counts.shape_lineages -ne 1 -or
+        $manifest.tenants[0].counts.mappings -ne 1 -or
+        $manifest.tenants[0].mappings[0].source_shape_id -ne $featureTenant.ShapeVersions[0].Id -or
         @($manifest.shares | Where-Object { $_.Kind -eq "SHAPE" }).Count -ne 3)
     {
         throw "Manifest omitted exact Shape versions, tenant definitions, or Shape-share outcomes."
@@ -1066,4 +1095,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V083 schema and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V084 schema and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, three kinds of mappings, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."

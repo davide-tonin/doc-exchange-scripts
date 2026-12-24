@@ -27,7 +27,7 @@ revision produces the same graph.
 .PARAMETER SkipReset
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
-database must already expose the exact published V001..V083 inventory, identity credential-expiry,
+database must already expose the exact published V001..V084 inventory, identity credential-expiry,
 hashed DOMAIN-verification, and document-attribute/Shape-sharing contracts or the seed aborts.
 
 .EXAMPLE
@@ -164,7 +164,7 @@ WITH migration_contract AS (
         TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL AS verify_function
 )
 SELECT CONCAT_WS('|',
-    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 83)) FROM migration_contract), FALSE),
+    COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 84)) FROM migration_contract), FALSE),
     NOT EXISTS (SELECT 1 FROM de_schema.flyway_schema_history WHERE success = FALSE),
     (SELECT COUNT(*) = 1 FROM column_contract),
     COALESCE((SELECT data_type = 'timestamp with time zone'
@@ -229,11 +229,11 @@ if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
 {
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
         "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
-        "clean/migrate rebuilds exact V001..V083 with identity credential expiry, hashed DOMAIN " +
+        "clean/migrate rebuilds exact V001..V084 with identity credential expiry, hashed DOMAIN " +
         "verification, tenant attribute definitions, editable Shapes, Document " +
         "Shape ids/attributes, explicit Shape shares, document routing, typed POVs, and Streams before the service or UI reads the database.")
 }
-Write-SeedStep "Published database contract V001..V083 with credential expiry, DOMAIN verification, and feature schema is exact"
+Write-SeedStep "Published database contract V001..V084 with credential expiry, DOMAIN verification, and feature schema is exact"
 
 # --- Phases 1-9 ---------------------------------------------------------------------------------
 

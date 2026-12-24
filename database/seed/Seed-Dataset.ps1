@@ -54,8 +54,8 @@ $script:SeedServiceIdentityNames = @(
 $script:SeedRoleCatalog = @(
     @{ Name = "Billing Operator";           Description = "Emette e consulta documenti di fatturazione.";        Allow = @("DOC_SEND", "DOC_READ", "ALIAS_READ", "SHAPE_READ") },
     @{ Name = "AP Clerk (read-only)";       Description = "Sola lettura sul ciclo passivo.";                     Allow = @("DOC_READ", "ALIAS_READ", "IDENTITY_READ") },
-    @{ Name = "EDI Integrator";             Description = "Integrazione EDI e gestione shape.";                  Allow = @("DOC_SEND", "DOC_READ", "SHAPE_READ", "SHAPE_CREATE", "SHAPE_UPDATE", "ALIAS_READ") },
-    @{ Name = "Compliance Auditor";         Description = "Accesso storico completo, nessuna scrittura.";        Allow = @("DOC_READ", "IDENTITY_READ", "IDENTITY_HISTORY", "ROLE_READ", "ROLE_HISTORY", "ALIAS_READ", "ALIAS_HISTORY", "GROUP_READ", "GROUP_HISTORY", "POV_READ", "POV_HISTORY") },
+    @{ Name = "EDI Integrator";             Description = "Integrazione EDI e gestione shape.";                  Allow = @("DOC_SEND", "DOC_READ", "SHAPE_READ", "SHAPE_CREATE", "SHAPE_UPDATE", "MAPPING_CREATE", "MAPPING_READ", "MAPPING_UPDATE", "ALIAS_READ") },
+    @{ Name = "Compliance Auditor";         Description = "Accesso storico completo, nessuna scrittura.";        Allow = @("DOC_READ", "IDENTITY_READ", "IDENTITY_HISTORY", "ROLE_READ", "ROLE_HISTORY", "ALIAS_READ", "ALIAS_HISTORY", "GROUP_READ", "GROUP_HISTORY", "POV_READ", "POV_HISTORY", "MAPPING_READ", "MAPPING_HISTORY") },
     @{ Name = "Warehouse Dispatcher";       Description = "Spedizioni e DDT dal magazzino.";                     Allow = @("DOC_SEND", "DOC_READ", "GROUP_READ") },
     @{ Name = "Customs Broker";             Description = "Pratiche doganali e gruppi di controparti.";          Allow = @("DOC_SEND", "DOC_READ", "ALIAS_READ", "GROUP_READ", "POV_READ") },
     @{ Name = "Partner (read-only)";        Description = "Accesso minimo per controparti esterne.";             Allow = @("DOC_READ") },
