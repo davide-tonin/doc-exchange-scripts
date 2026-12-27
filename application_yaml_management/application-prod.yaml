@@ -220,6 +220,7 @@ app:
                 OAUTH2_CALLBACK: { limits: [ { capacity: 20, window: PT10S }, { capacity: 120, window: PT1M } ] }
                 OAUTH2_COMPLETE: { limits: [ { capacity: 20, window: PT10S }, { capacity: 120, window: PT1M } ] }
                 OAUTH2_TOKEN: { limits: [ { capacity: 30, window: PT10S }, { capacity: 300, window: PT1M } ] }
+                MAPPING_DRAFT: { limits: [ { capacity: 5, window: PT1M } ] }
             tenant:
                 CORE: { limits: [ { capacity: 1000, window: PT10S }, { capacity: 10000, window: PT1M } ] }
                 ADMIN: { limits: [ { capacity: 100, window: PT10S }, { capacity: 1000, window: PT1M } ] }
@@ -227,9 +228,16 @@ app:
                 OAUTH2_CALLBACK: { limits: [ { capacity: 100, window: PT10S }, { capacity: 1000, window: PT1M } ] }
                 OAUTH2_COMPLETE: { limits: [ { capacity: 100, window: PT10S }, { capacity: 1000, window: PT1M } ] }
                 OAUTH2_TOKEN: { limits: [ { capacity: 100, window: PT10S }, { capacity: 1000, window: PT1M } ] }
+                MAPPING_DRAFT: { limits: [ { capacity: 20, window: PT10M } ] }
         cache:
             maximum-size: 100000
             expire-after-access: PT10M
+    language-models:
+        enabled: false
+        max-concurrent-runs: 10
+        max-run-duration: PT5M
+        max-output-tokens: 32000
+        max-run-dollars: 0.5
 
 springdoc:
     api-docs:
