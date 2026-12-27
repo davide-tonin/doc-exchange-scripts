@@ -189,6 +189,7 @@ foreach ($required in @(
     "alias_domain_challenge",
     "fn_alias_domain_challenge_create",
     "fn_alias_domain_verify_publish",
+    "fn_alias_vat_review",
     "outbox_document",
     "route_turn",
     "shape_sid",

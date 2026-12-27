@@ -160,8 +160,9 @@ WITH migration_contract AS (
             WHERE table_schema = 'de_schema' AND table_name = 'alias_domain_challenge'
               AND column_name IN ('token', 'record_value', 'challenge_token')
         ) AS secret_shape,
-        TO_REGPROCEDURE('de_schema.fn_alias_domain_challenge_create(integer,bigint,bigint,text,text,bytea,timestamp with time zone,bigint)') IS NOT NULL AS create_function,
-        TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL AS verify_function
+        TO_REGPROCEDURE('de_schema.fn_alias_domain_challenge_create(integer,bigint,bigint,bigint,text,text,bytea,timestamp with time zone,smallint,bigint)') IS NOT NULL AS create_function,
+        TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL
+            AND TO_REGPROCEDURE('de_schema.fn_alias_vat_review(text,bigint,boolean,character,text)') IS NOT NULL AS verify_function
 )
 SELECT CONCAT_WS('|',
     COALESCE((SELECT installed = ARRAY(SELECT generate_series(1, 84)) FROM migration_contract), FALSE),

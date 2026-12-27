@@ -147,6 +147,9 @@ app:
             dns-max-concurrent-lookups: 64
             dns-max-records: 32
             dns-max-response-bytes: 16384
+        vat-verification:
+            pec-address: "REPLACE_WITH_REAL_PEC_ADDRESS"
+            email-address: "REPLACE_WITH_REAL_ADDRESS"
     resources:
         secrets-bucket-preset: secrets_bucket
         receipts-bucket-preset: receipt_bucket

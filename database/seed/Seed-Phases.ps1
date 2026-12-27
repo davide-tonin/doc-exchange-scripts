@@ -274,7 +274,7 @@ function Add-SeedAliases
         if ($remaining -le 0) { break }
         $domain = ([string] $domainDefinition.Value).ToLowerInvariant()
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias DOMAIN" -Method POST `
-            -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $domain }
+            -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $domain; valid_for_months = 12 }
         $response = $result.Json
         if ($null -eq $response -or $response.type -ne "DOMAIN" -or
             $response.value -ne $domain -or $response.status -ne "REQUESTED" -or
@@ -315,10 +315,11 @@ function Add-SeedAliases
     {
         if ($remaining -le 0) { break }
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias EMAIL" -Method POST `
-            -Route "/aliases/" -Body @{ type = "EMAIL"; value = $address } -AllowStatus @(409, 422)
+            -Route "/aliases/" -Body @{ type = "EMAIL"; value = $address; valid_for_months = 12 } -AllowStatus @(409, 422)
         if ($result.Ok)
         {
-            [void] $Tenant.Aliases.Add([pscustomobject]@{ Id = $result.Json.id; Type = "EMAIL"; Value = $address })
+            [void] $Tenant.Aliases.Add([pscustomobject]@{
+                Id = $result.Json.id; Type = "EMAIL"; Value = $address; Code = [string] $result.Json.verification.code })
             $remaining--
         }
         else { [void] $Tenant.CapHits.Add("alias:$address=$($result.Status)") }
@@ -327,10 +328,11 @@ function Add-SeedAliases
     if ($definition.VatId -and $remaining -gt 0)
     {
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias VAT_ID" -Method POST `
-            -Route "/aliases/" -Body @{ type = "VAT_ID"; value = $definition.VatId } -AllowStatus @(409, 422)
+            -Route "/aliases/" -Body @{ type = "VAT_ID"; value = $definition.VatId; valid_for_months = 12 } -AllowStatus @(409, 422)
         if ($result.Ok)
         {
-            [void] $Tenant.Aliases.Add([pscustomobject]@{ Id = $result.Json.id; Type = "VAT_ID"; Value = $definition.VatId })
+            [void] $Tenant.Aliases.Add([pscustomobject]@{
+                Id = $result.Json.id; Type = "VAT_ID"; Value = $definition.VatId; Reference = [string] $result.Json.verification.reference })
             $remaining--
         }
         else { [void] $Tenant.CapHits.Add("alias:vat=$($result.Status)") }
@@ -1238,7 +1240,7 @@ function Assert-SeedClaimedDomainRejected
     )
     $before = Get-SeedDomainClaimCounts -Tenant $Claimant -Domain $Domain
     $result = Invoke-SeedTenantApi -Tenant $Claimant -Context "claimed DOMAIN proof" -Method POST `
-        -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $Domain } -AllowStatus @(409)
+        -Route "/aliases/" -Body @{ type = "DOMAIN"; value = $Domain; valid_for_months = 12 } -AllowStatus @(409)
     $expectedDetail = "This alias is already verified for a tenant. If you believe it was verified incorrectly, contact support."
     $problemCode = $null
     if ($null -ne $result.Json -and $result.Json.PSObject.Properties["properties"] -and
@@ -1259,13 +1261,59 @@ function Assert-SeedClaimedDomainRejected
     Write-SeedStep ("claimed domain {0} rejected for {1} with exact 409 and no row" -f $Domain, $Claimant.Key)
 }
 
+function Confirm-SeedEmailAlias
+{
+    param(
+        [Parameter(Mandatory = $true)] $Tenant,
+        [Parameter(Mandatory = $true)] $Alias
+    )
+    if ($Alias.Code -notmatch '^[0-9]{6}$')
+    {
+        throw "Alias create returned no code for $($Alias.Value). The seed needs app.tenant-init.seed-echo on loopback QA."
+    }
+    $route = "/aliases/{0}:verify" -f $Alias.Id
+    $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias EMAIL verify" -Method POST `
+        -Route $route -Body @{ code = $Alias.Code } -AllowStatus @(410)
+    if ($result.Status -eq 410)
+    {
+        # A long run outlives the 15 minutes of the first code.
+        $sent = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias EMAIL send-code" -Method POST `
+            -Route ("/aliases/{0}:send-code" -f $Alias.Id)
+        $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "alias EMAIL verify" -Method POST `
+            -Route $route -Body @{ code = [string] $sent.Json.verification.code }
+    }
+    if ($result.Json.status -ne "PUBLISHED") { throw "EMAIL alias $($Alias.Value) was not published." }
+}
+
+function Complete-SeedVatReview
+{
+    param(
+        [Parameter(Mandatory = $true)] $Alias,
+        [Parameter(Mandatory = $true)] [string] $Decision,
+        [Parameter(Mandatory = $true)] [string] $ExpectedStatus
+    )
+    if ($Alias.Reference -notmatch '^VAT-[2-9A-HJ-NP-Z]{8}$')
+    {
+        throw "Alias create returned no reference for $($Alias.Value)."
+    }
+    $output = @(Invoke-SeedSql -Sql @"
+SELECT out_status FROM de_schema.fn_alias_vat_review('$($Alias.Reference)',
+    (SELECT id FROM de_schema.backoffice_operator WHERE is_active ORDER BY id LIMIT 1), $Decision);
+"@ | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+    if ($output.Count -ne 1 -or $output[0] -ne $ExpectedStatus)
+    {
+        throw "VAT review of $($Alias.Value) did not end as $ExpectedStatus."
+    }
+}
+
 <#
 .SYNOPSIS
 Walks verifiable aliases to PUBLISHED, leaving a deliberate spread of lifecycle states behind.
 
 .DESCRIPTION
-AliasCommandMapper lands EMAIL, VAT_ID, and DOMAIN aliases in REQUESTED. EMAIL/VAT_ID retain
-their existing transition fixture path. Selected DOMAIN rows use a seed-only migration-owner
+AliasCommandMapper lands EMAIL, VAT_ID, and DOMAIN aliases in REQUESTED. An EMAIL is verified through
+the public API with the code that a loopback seed call gets back. A VAT_ID is decided with the review
+function of the operator. Selected DOMAIN rows use a seed-only migration-owner
 path that reads the stored challenge tag and calls the production verifier; no raw DNS value is
 reconstructed. A separate migration-owner transaction creates the deliberate expired DOMAIN.
 This must happen before documents are sent because only published aliases resolve.
@@ -1298,14 +1346,18 @@ function Invoke-SeedPhaseAliasPromotion
 
             if ($terminal -eq "RQ") { continue }
 
-            $steps = @("IP")
-            if ($terminal -eq "PB") { $steps = @("IP", "VR", "PB") }
-            elseif ($terminal -eq "RJ") { $steps = @("IP", "RJ") }
-
-            foreach ($step in $steps)
+            if ($terminal -eq "PB")
             {
-                $stepReject = "NULL"
-                if ($step -eq "RJ") { $stepReject = $reject }
+                if ($alias.Type -eq "EMAIL") { Confirm-SeedEmailAlias -Tenant $tenant -Alias $alias }
+                else { Complete-SeedVatReview -Alias $alias -Decision "TRUE, NULL, NULL" -ExpectedStatus "PB" }
+            }
+            elseif ($terminal -eq "RJ" -and $alias.Type -eq "VAT_ID")
+            {
+                Complete-SeedVatReview -Alias $alias -Decision "FALSE, 'NR', NULL" -ExpectedStatus "RJ"
+            }
+            else
+            {
+                # Neither state has an API: a claim in progress, and a rejected email address.
                 $canonicalAlias = $tenant.CanonicalAlias.ToString().Replace("'", "''")
                 $sql = @"
 SELECT set_config(
@@ -1317,11 +1369,11 @@ SELECT set_config(
     FALSE);
 SELECT 1 FROM de_schema.fn_alias_transition(
     CURRENT_SETTING('app.tenant_context')::INT,
-    '$typeCode', '$normalized', '$step',
+    '$typeCode', '$normalized', '$terminal',
     (SELECT version_id FROM de_schema.identity
       WHERE tenant_id = CURRENT_SETTING('app.tenant_context')::INT
       ORDER BY version_id LIMIT 1),
-    NULL, NULL, NULL, 'OT', NULL, $stepReject, NULL);
+    NULL, NULL, NULL, NULL, NULL, $reject, NULL);
 "@
                 Invoke-SeedSql -Sql $sql -Quiet | Out-Null
             }
