@@ -883,8 +883,15 @@ if ($emptyTenant.Povs.Count -ne 0 -or $null -ne $emptyTenant.DefaultPovId)
 {
     throw "A tenant without configured POVs must stay empty."
 }
-if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count -or
-    $script:povRequests.Count -ne $script:SeedPovCatalog.Count)
+$derivedPovs = @($script:povRequests | Where-Object { $_.Body.include_mappable })
+$typedPovs = @($script:povRequests | Where-Object { -not $_.Body.include_mappable })
+if ($derivedPovs.Count -ne 1 -or -not $derivedPovs[0].Body.convert_to_target -or
+    @($featureTenant.Mappings | Where-Object { $_.target_shape_id -eq $derivedPovs[0].Body.shape_id }).Count -eq 0)
+{
+    throw "POV seed did not create one converting POV on a Shape that has mappings."
+}
+if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count + 1 -or
+    $typedPovs.Count -ne $script:SeedPovCatalog.Count)
 {
     throw "POV seed did not create every V2 filter template."
 }
@@ -894,8 +901,9 @@ if ($script:povRequests[0].Body.shape_id -ne "busy-received-type")
 {
     throw "The first received POV does not read the busiest received type."
 }
-foreach ($request in $script:povRequests)
+foreach ($request in $typedPovs)
 {
+    if ($request.Body.convert_to_target -ne $false) { throw "A typed POV must not convert." }
     if ($request.Body.shape_id -notin $partitionTypes[$request.Body.partition_id])
     {
         throw "POV type is neither owned nor received by the tenant."

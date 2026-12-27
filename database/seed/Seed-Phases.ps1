@@ -2107,6 +2107,8 @@ function Add-SeedPovs
             to_datetime   = (Get-SeedIsoNow -AddMonths 12)
             partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
             shape_id      = $type
+            include_mappable  = $false
+            convert_to_target = $false
             filter        = (New-SeedPovFilter -Template $template)
         }
         $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "pov" -Method POST `
@@ -2118,6 +2120,37 @@ function Add-SeedPovs
             Filter = $body.filter
         })
     }
+    Add-SeedDerivedPov -Tenant $Tenant -PartitionId $partitionByPath["received"]
+}
+
+# One POV that reads every Shape mapped to an own one and converts the documents, on the Shape with the most mappings.
+function Add-SeedDerivedPov
+{
+    param($Tenant, [string] $PartitionId)
+
+    $target = @($Tenant.Mappings) | Group-Object { $_.target_shape_id } |
+        Sort-Object -Property @{ Expression = "Count"; Descending = $true }, Name | Select-Object -First 1
+    if ($null -eq $target) { return }
+
+    $name = "Nel mio formato"
+    $filter = [ordered]@{ and = @() }
+    $body = @{
+        display_name      = $name
+        description       = "Tutti i tipi convertibili, nel formato proprio."
+        from_datetime     = (Get-SeedIsoNow -AddMonths -36)
+        to_datetime       = (Get-SeedIsoNow -AddMonths 12)
+        partition_id      = $PartitionId
+        shape_id          = $target.Name
+        include_mappable  = $true
+        convert_to_target = $true
+        filter            = $filter
+    }
+    $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "derived pov" -Method POST `
+        -Route "/povs/" -Body $body -AllowStatus @(409, 422)
+    if (-not $result.Ok) { [void] $Tenant.CapHits.Add("derived pov=$($result.Status)"); return }
+    [void] $Tenant.Povs.Add([pscustomobject]@{
+        Id = $result.Json.id; Name = $name; TenantRole = "RECIPIENT"; ShapeId = $target.Name; Filter = $filter
+    })
 }
 
 function Add-SeedPovGrants
