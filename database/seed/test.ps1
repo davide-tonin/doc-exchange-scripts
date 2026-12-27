@@ -179,7 +179,7 @@ foreach ($scale in @("Fast", "Full"))
 
 $entryPointText = Get-Content -LiteralPath $entryPoint -Raw -Encoding UTF8
 foreach ($required in @(
-    "ARRAY(SELECT generate_series(1, 84))",
+    'ARRAY[$expectedMigrations]::INT[]',
     "credential_expires_at",
     "ck__identity__credential_expiry_shape",
     "timestamp with time zone",
@@ -1104,4 +1104,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact V084 schema and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, three kinds of mappings, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact migration inventory and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, three kinds of mappings, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
