@@ -1297,6 +1297,7 @@ function Complete-SeedVatReview
         throw "Alias create returned no reference for $($Alias.Value)."
     }
     $output = @(Invoke-SeedSql -Sql @"
+SET ROLE aliasdomainverifier_role;
 SELECT out_status FROM de_schema.fn_alias_vat_review('$($Alias.Reference)',
     (SELECT id FROM de_schema.backoffice_operator WHERE is_active ORDER BY id LIMIT 1), $Decision);
 "@ | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
