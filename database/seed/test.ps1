@@ -857,7 +857,7 @@ if (-not $explicitNullSeen -or -not $missingOptionalSeen -or -not $manualStringS
     throw "Document chunk missed nullable, missing-optional, manual-string, or old-version coverage."
 }
 
-$featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count
+$featureTenant.Definition["Povs"] = $script:SeedPovCatalog.Count + 1
 $featureTenant.ReceivedTypes.RECIPIENT["rare-received-type"] = 1
 $featureTenant.ReceivedTypes.RECIPIENT["busy-received-type"] = 9
 $shareRecord = [pscustomobject]@{
@@ -891,7 +891,7 @@ if ($derivedPovs.Count -ne 1 -or -not $derivedPovs[0].Body.convert_to_target -or
 {
     throw "POV seed did not create one converting POV on a Shape that has mappings."
 }
-if ($featureTenant.Povs.Count -ne $script:SeedPovCatalog.Count + 1 -or
+if ($featureTenant.Povs.Count -ne $featureTenant.Definition["Povs"] -or
     $typedPovs.Count -ne $script:SeedPovCatalog.Count)
 {
     throw "POV seed did not create every V2 filter template."
