@@ -2087,7 +2087,9 @@ function Add-SeedPovs
         if (-not $partitionByPath.ContainsKey($requiredPath)) { throw "Fresh tenant is missing bootstrap partition '$requiredPath'." }
     }
     $rolePaths = @{ SENDER = "sent"; RECIPIENT = "received"; CC = "cc" }
+    # The converting POV counts, too: the largest tenant is exactly at the limit of the service.
     $target = $definition.Povs
+    if ($Tenant.Mappings.Count -gt 0 -and $target -gt 0) { $target-- }
     $usedTypes = @{ SENDER = 0; RECIPIENT = 0; CC = 0 }
     for ($i = 0; $i -lt $target; $i++)
     {
@@ -2120,16 +2122,21 @@ function Add-SeedPovs
             Filter = $body.filter
         })
     }
-    Add-SeedDerivedPov -Tenant $Tenant -PartitionId $partitionByPath["received"]
+    if ($target -lt $definition.Povs) { Add-SeedDerivedPov -Tenant $Tenant -PartitionId $partitionByPath["received"] }
 }
 
-# One POV that reads every Shape mapped to an own one and converts the documents, on the Shape with the most mappings.
+# One POV that reads every Shape mapped to an own one and converts the documents, on the Shape that gets the most of them.
 function Add-SeedDerivedPov
 {
     param($Tenant, [string] $PartitionId)
 
+    $received = $Tenant.ReceivedTypes.RECIPIENT
     $target = @($Tenant.Mappings) | Group-Object { $_.target_shape_id } |
-        Sort-Object -Property @{ Expression = "Count"; Descending = $true }, Name | Select-Object -First 1
+        Sort-Object -Property @{ Descending = $true; Expression = {
+            $documents = 0
+            foreach ($mapping in $_.Group) { $documents += [int] $received[[string] $mapping.source_shape_id] }
+            $documents
+        } }, @{ Expression = "Count"; Descending = $true }, Name | Select-Object -First 1
     if ($null -eq $target) { return }
 
     $name = "Nel mio formato"
