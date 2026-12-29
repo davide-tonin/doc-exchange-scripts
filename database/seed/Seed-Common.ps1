@@ -40,7 +40,7 @@ function Write-SeedWarn
 function ConvertTo-SeedJson
 {
     param([Parameter(Mandatory = $true)] $Value)
-    # Depth 30: shape schemas and DSL filters nest deeply; ConvertTo-Json truncates silently at 2.
+    # Depth 30: contract schemas and DSL filters nest deeply; ConvertTo-Json truncates silently at 2.
     # -InputObject rather than the pipeline: piping unrolls a top-level array and would turn a
     # one-element array body into a bare scalar.
     return (ConvertTo-Json -InputObject $Value -Depth 30 -Compress)

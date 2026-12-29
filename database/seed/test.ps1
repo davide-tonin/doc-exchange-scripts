@@ -108,9 +108,9 @@ $script:SeedTenantLoginPasswords = @{}
 foreach ($scale in @("Fast", "Full"))
 {
     $dataset = Get-SeedDataset -Scale $scale
-    if ($dataset.Caps.Shapes -ne 100)
+    if ($dataset.Caps.Contracts -ne 100)
     {
-        throw "Unexpected $scale Shape cap."
+        throw "Unexpected $scale Contract cap."
     }
     $definitionCounts = @($dataset.Tenants | ForEach-Object { $_.TenantAttributeDefinitions } |
         Sort-Object -Unique)
@@ -118,25 +118,25 @@ foreach ($scale in @("Fast", "Full"))
     {
         throw "$scale dataset does not cover zero, one, and two tenant attribute definitions."
     }
-    if (@($dataset.ShapeCatalog | Where-Object { [string]::IsNullOrWhiteSpace($_.AttributePointer) }).Count -ne 0)
+    if (@($dataset.ContractCatalog | Where-Object { [string]::IsNullOrWhiteSpace($_.AttributePointer) }).Count -ne 0)
     {
-        throw "$scale Shape catalog has a missing inferred-attribute pointer."
+        throw "$scale Contract catalog has a missing inferred-attribute pointer."
     }
-    if (@($dataset.ShapeShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "ENABLED" }).Count -eq 0 -or
-        @($dataset.ShapeShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "DISABLED" }).Count -eq 0 -or
-        @($dataset.ShapeShares | Where-Object { $_.Contains("ExpectedConflict") -and $_.ExpectedConflict }).Count -ne 1)
+    if (@($dataset.ContractShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "ENABLED" }).Count -eq 0 -or
+        @($dataset.ContractShares | Where-Object { $_.Contains("Status") -and $_.Status -eq "DISABLED" }).Count -eq 0 -or
+        @($dataset.ContractShares | Where-Object { $_.Contains("ExpectedConflict") -and $_.ExpectedConflict }).Count -ne 1)
     {
-        throw "$scale dataset does not cover enabled, disabled, and rejected self Shape shares."
+        throw "$scale dataset does not cover enabled, disabled, and rejected self Contract shares."
     }
-    if (@($dataset.Tenants | Where-Object { $_.Sends -gt 0 -and $_.Shapes -eq 0 }).Count -ne 0)
+    if (@($dataset.Tenants | Where-Object { $_.Sends -gt 0 -and $_.Contracts -eq 0 }).Count -ne 0)
     {
-        throw "$scale dataset has a positive sender without an owned exact Shape version."
+        throw "$scale dataset has a positive sender without an owned exact Contract version."
     }
     $attributeOps = @($dataset.PovCatalog | ForEach-Object { $_.AttributeOp } |
         Sort-Object -Unique)
     if (($attributeOps -join ",") -ne "eq,exists,in,is_missing,is_null" -or
         @($dataset.PovCatalog | Where-Object {
-            $_.Contains("ShapePrefix") -or $_.Contains("SubjectPresent")
+            $_.Contains("ContractPrefix") -or $_.Contains("SubjectPresent")
         }).Count -ne 0)
     {
         throw "$scale POV catalog does not freeze all five V2 attribute operators without legacy fields."
@@ -184,15 +184,15 @@ foreach ($required in @(
     "ck__identity__credential_expiry_shape",
     "timestamp with time zone",
     "tenant_attribute_definition",
-    "shape_version_id",
-    "shape_share",
+    "contract_version_id",
+    "contract_share",
     "alias_domain_challenge",
     "fn_alias_domain_challenge_create",
     "fn_alias_domain_verify_publish",
     "fn_alias_vat_review",
     "outbox_document",
     "route_turn",
-    "shape_sid",
+    "contract_sid",
     "Wait-SeedRouting"
 ))
 {
@@ -207,13 +207,13 @@ $script:oauth2Proofs = 0
 $script:oauth2Rejections = 0
 $script:attributeDefinitionSequence = 0
 $script:attributeDefinitionRequests = New-Object System.Collections.ArrayList
-$script:shapeSequence = 0
-$script:shapeVersionSequence = 0
-$script:shapeETags = @{}
-$script:shapeRequests = New-Object System.Collections.ArrayList
-$script:shapeShareSequence = 0
-$script:shapeShareStates = @{}
-$script:shapeShareRequests = New-Object System.Collections.ArrayList
+$script:contractSequence = 0
+$script:contractVersionSequence = 0
+$script:contractETags = @{}
+$script:contractRequests = New-Object System.Collections.ArrayList
+$script:contractShareSequence = 0
+$script:contractShareStates = @{}
+$script:contractShareRequests = New-Object System.Collections.ArrayList
 $script:mappingRequests = New-Object System.Collections.ArrayList
 $script:povSequence = 0
 $script:povGrants = New-Object System.Collections.ArrayList
@@ -248,7 +248,7 @@ function Assert-SeedOauth2ClientCredentialRejected
     }
     $script:oauth2Rejections++
 }
-function Get-MockedShapeSnapshot
+function Get-MockedContractSnapshot
 {
     param($Tenant, $Body)
     $snapshot = New-Object System.Collections.ArrayList
@@ -270,7 +270,7 @@ function Get-MockedShapeSnapshot
             $pointer = $attribute.pointer
         }
         [void] $snapshot.Add([pscustomobject][ordered]@{
-            scope = "SHAPE"; key = $attribute.key; description = $attribute.description
+            scope = "CONTRACT"; key = $attribute.key; description = $attribute.description
             kind = $attribute.kind; enum_values = $attribute.enum_values
             required = $attribute.required; nullable = $attribute.nullable
             source = $attribute.source; pointer = $pointer
@@ -278,18 +278,18 @@ function Get-MockedShapeSnapshot
     }
     return $snapshot.ToArray()
 }
-function New-MockedShapeResponse
+function New-MockedContractResponse
 {
-    param($Tenant, $Body, [string] $ShapeId, [string] $Method, [string] $Route, [int] $Status)
-    $versionId = "shape-version-$($script:shapeVersionSequence)"
-    $script:shapeETags[$ShapeId] = '"{0}"' -f $versionId
-    [void] $script:shapeRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
+    param($Tenant, $Body, [string] $ContractId, [string] $Method, [string] $Route, [int] $Status)
+    $versionId = "contract-version-$($script:contractVersionSequence)"
+    $script:contractETags[$ContractId] = '"{0}"' -f $versionId
+    [void] $script:contractRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
     return [pscustomobject]@{
-        Ok = $true; Status = $Status; ETag = $script:shapeETags[$ShapeId]
+        Ok = $true; Status = $Status; ETag = $script:contractETags[$ContractId]
         Json = [pscustomobject]@{
-            id = $ShapeId; version_id = $versionId; public_version = $Body.public_version
+            id = $ContractId; version_id = $versionId; public_version = $Body.public_version
             normalized_name = $Body.name.ToLowerInvariant()
-            attributes = @(Get-MockedShapeSnapshot -Tenant $Tenant -Body $Body)
+            attributes = @(Get-MockedContractSnapshot -Tenant $Tenant -Body $Body)
         }
     }
 }
@@ -331,22 +331,22 @@ function Invoke-SeedTenantApi
             }
         }
     }
-    if ($Route -eq "/shapes/" -and $Method -eq "POST")
+    if ($Route -eq "/contracts/" -and $Method -eq "POST")
     {
-        $script:shapeSequence++
-        $script:shapeVersionSequence++
-        $shapeId = "shape-stable-$($script:shapeSequence)"
-        return New-MockedShapeResponse -Tenant $Tenant -Body $Body -ShapeId $shapeId -Method $Method -Route $Route -Status 201
+        $script:contractSequence++
+        $script:contractVersionSequence++
+        $contractId = "contract-stable-$($script:contractSequence)"
+        return New-MockedContractResponse -Tenant $Tenant -Body $Body -ContractId $contractId -Method $Method -Route $Route -Status 201
     }
-    if ($Method -eq "PATCH" -and $Route -match '^/shapes/([^/]+)$')
+    if ($Method -eq "PATCH" -and $Route -match '^/contracts/([^/]+)$')
     {
-        $shapeId = $Matches[1]
-        if (-not $script:shapeETags.ContainsKey($shapeId) -or $Header["If-Match"] -ne $script:shapeETags[$shapeId])
+        $contractId = $Matches[1]
+        if (-not $script:contractETags.ContainsKey($contractId) -or $Header["If-Match"] -ne $script:contractETags[$contractId])
         {
-            throw "Shape edit of '$shapeId' did not use the id and the last ETag."
+            throw "Contract edit of '$contractId' did not use the id and the last ETag."
         }
-        $script:shapeVersionSequence++
-        return New-MockedShapeResponse -Tenant $Tenant -Body $Body -ShapeId $shapeId -Method $Method -Route $Route -Status 200
+        $script:contractVersionSequence++
+        return New-MockedContractResponse -Tenant $Tenant -Body $Body -ContractId $contractId -Method $Method -Route $Route -Status 200
     }
     if ($Method -eq "POST" -and $Route -eq "/mappings/")
     {
@@ -359,11 +359,11 @@ function Invoke-SeedTenantApi
             }
         }
     }
-    if ($Method -eq "PUT" -and $Route -match '^/shapes/([^/]+)/shares/([^/]+)$')
+    if ($Method -eq "PUT" -and $Route -match '^/contracts/([^/]+)/shares/([^/]+)$')
     {
-        $shapeId = $Matches[1]
+        $contractId = $Matches[1]
         $granteeTenantId = $Matches[2]
-        [void] $script:shapeShareRequests.Add([pscustomobject]@{
+        [void] $script:contractShareRequests.Add([pscustomobject]@{
             Method = $Method; Route = $Route; Header = $Header; Body = $Body
         })
         if ($granteeTenantId -eq [string] $Tenant.TenantId)
@@ -372,39 +372,39 @@ function Invoke-SeedTenantApi
         }
         if ($null -eq $Header -or $Header["If-None-Match"] -ne "*")
         {
-            throw "Shape-share create omitted literal If-None-Match *."
+            throw "Contract-share create omitted literal If-None-Match *."
         }
-        $script:shapeShareSequence++
-        $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
+        $script:contractShareSequence++
+        $etag = '"contract-share-version-{0}"' -f $script:contractShareSequence
         $state = [pscustomobject]@{
-            ShapeId = $shapeId; GranteeTenantId = $granteeTenantId
+            ContractId = $contractId; GranteeTenantId = $granteeTenantId
             Status = "ENABLED"; ETag = $etag
         }
-        $script:shapeShareStates[$Route] = $state
+        $script:contractShareStates[$Route] = $state
         return [pscustomobject]@{ Ok = $true; Status = 200; ETag = $etag; Json = $state }
     }
-    if ($Method -eq "PATCH" -and $Route -match '^(/shapes/[^/]+/shares/[^/]+)/status$')
+    if ($Method -eq "PATCH" -and $Route -match '^(/contracts/[^/]+/shares/[^/]+)/status$')
     {
         $resourceRoute = $Matches[1]
-        [void] $script:shapeShareRequests.Add([pscustomobject]@{
+        [void] $script:contractShareRequests.Add([pscustomobject]@{
             Method = $Method; Route = $Route; Header = $Header; Body = $Body
         })
-        if (-not $script:shapeShareStates.ContainsKey($resourceRoute))
+        if (-not $script:contractShareStates.ContainsKey($resourceRoute))
         {
-            throw "Shape-share status patch has no created resource."
+            throw "Contract-share status patch has no created resource."
         }
-        $prior = $script:shapeShareStates[$resourceRoute]
+        $prior = $script:contractShareStates[$resourceRoute]
         if ($null -eq $Header -or $Header["If-Match"] -ne $prior.ETag)
         {
-            throw "Shape-share status patch did not use the exact create ETag."
+            throw "Contract-share status patch did not use the exact create ETag."
         }
-        $script:shapeShareSequence++
-        $etag = '"shape-share-version-{0}"' -f $script:shapeShareSequence
+        $script:contractShareSequence++
+        $etag = '"contract-share-version-{0}"' -f $script:contractShareSequence
         $state = [pscustomobject]@{
-            ShapeId = $prior.ShapeId; GranteeTenantId = $prior.GranteeTenantId
+            ContractId = $prior.ContractId; GranteeTenantId = $prior.GranteeTenantId
             Status = $Body.status; ETag = $etag
         }
-        $script:shapeShareStates[$resourceRoute] = $state
+        $script:contractShareStates[$resourceRoute] = $state
         return [pscustomobject]@{ Ok = $true; Status = 200; ETag = $etag; Json = $state }
     }
     if ($Method -eq "GET" -and $Route -eq "/queue-partitions/") {
@@ -414,7 +414,7 @@ function Invoke-SeedTenantApi
     }
     if ($Method -eq "POST" -and $Route -eq "/povs/")
     {
-        if (-not $Body.shape_id) { throw "POV seed must name its document type" }
+        if (-not $Body.contract_id) { throw "POV seed must name its document type" }
         if (-not $Body.partition_id -or $Body.ContainsKey("tenant_role")) { throw "POV seed must subscribe to its resolved partition" }
         $script:povSequence++
         [void] $script:povRequests.Add([pscustomobject]@{ Method = $Method; Route = $Route; Body = $Body })
@@ -590,7 +590,7 @@ function New-FeatureSeedTenant
     param(
         [string] $Key,
         [int] $DefinitionCount,
-        [int] $ShapeVersionCount,
+        [int] $ContractVersionCount,
         [string] $TenantId = "$Key-tenant"
     )
     return [ordered]@{
@@ -606,7 +606,7 @@ function New-FeatureSeedTenant
         ReceivedTypes = @{ RECIPIENT = @{}; CC = @{} }
         Definition = [ordered]@{
             TenantAttributeDefinitions = $DefinitionCount
-            Shapes = $ShapeVersionCount
+            Contracts = $ContractVersionCount
             Povs = 0
         }
         AttributeDefinitions = New-Object System.Collections.ArrayList
@@ -614,17 +614,17 @@ function New-FeatureSeedTenant
         Streams = New-Object System.Collections.ArrayList
         Roles = New-Object System.Collections.ArrayList
         Identities = New-Object System.Collections.ArrayList
-        Shapes = New-Object System.Collections.ArrayList
-        ShapeVersions = New-Object System.Collections.ArrayList
-        ShapeShares = New-Object System.Collections.ArrayList
+        Contracts = New-Object System.Collections.ArrayList
+        ContractVersions = New-Object System.Collections.ArrayList
+        ContractShares = New-Object System.Collections.ArrayList
         Mappings = New-Object System.Collections.ArrayList
         CapHits = New-Object System.Collections.ArrayList
     }
 }
 
-$featureTenant = New-FeatureSeedTenant -Key "feature" -DefinitionCount 2 -ShapeVersionCount 6
+$featureTenant = New-FeatureSeedTenant -Key "feature" -DefinitionCount 2 -ContractVersionCount 6
 Add-SeedTenantAttributeDefinitions -Tenant $featureTenant
-Add-SeedShapes -Tenant $featureTenant -Random (New-SeedRandom 101)
+Add-SeedContracts -Tenant $featureTenant -Random (New-SeedRandom 101)
 foreach ($request in @($script:attributeDefinitionRequests))
 {
     if (($request.Keys -join ",") -ne "key,description,kind,enum_values,required,nullable" -or
@@ -634,22 +634,22 @@ foreach ($request in @($script:attributeDefinitionRequests))
     }
 }
 if ($featureTenant.AttributeDefinitions.Count -ne 2 -or
-    $featureTenant.Shapes.Count -ne 2 -or
-    $featureTenant.ShapeVersions.Count -ne 6 -or
-    @($featureTenant.Shapes | Where-Object { $_.Versions.Count -ne 3 }).Count -ne 0)
+    $featureTenant.Contracts.Count -ne 2 -or
+    $featureTenant.ContractVersions.Count -ne 6 -or
+    @($featureTenant.Contracts | Where-Object { $_.Versions.Count -ne 3 }).Count -ne 0)
 {
-    throw "Tenant definitions or Shape accounting is not exact."
+    throw "Tenant definitions or Contract accounting is not exact."
 }
 
-$featureShapeRequests = @($script:shapeRequests)
-if ($featureShapeRequests.Count -ne 7 -or
-    (@($featureShapeRequests | Where-Object { $_.Method -eq "POST" } |
+$featureContractRequests = @($script:contractRequests)
+if ($featureContractRequests.Count -ne 7 -or
+    (@($featureContractRequests | Where-Object { $_.Method -eq "POST" } |
         ForEach-Object { $_.Body.public_version }) -join ",") -ne "1,2,3,1,2,3" -or
-    @($featureShapeRequests | Where-Object { $_.Method -eq "PATCH" -and $_.Body.status -eq "ENABLED" }).Count -ne 1)
+    @($featureContractRequests | Where-Object { $_.Method -eq "PATCH" -and $_.Body.status -eq "ENABLED" }).Count -ne 1)
 {
     throw "Expected three public versions of two names plus one edit."
 }
-foreach ($request in $featureShapeRequests)
+foreach ($request in $featureContractRequests)
 {
     $expectedKeys = "name,public_version,description,schema,tenant_attribute_bindings,attributes"
     if ($request.Method -eq "PATCH") { $expectedKeys += ",status" }
@@ -657,12 +657,12 @@ foreach ($request in $featureShapeRequests)
         @($request.Body.tenant_attribute_bindings).Count -ne 2 -or
         @($request.Body.attributes).Count -ne 3)
     {
-        throw "Shape request is not the exact full snapshot representation."
+        throw "Contract request is not the exact full snapshot representation."
     }
     $attributeKeys = @($request.Body.attributes | ForEach-Object { $_.key })
     if (($attributeKeys -join ",") -ne "document_no,purpose,comment")
     {
-        throw "Shape-local attribute order is not canonical."
+        throw "Contract-local attribute order is not canonical."
     }
     $documentNumber = @($request.Body.attributes | Where-Object { $_.key -eq "document_no" })[0]
     $purpose = @($request.Body.attributes | Where-Object { $_.key -eq "purpose" })[0]
@@ -676,85 +676,85 @@ foreach ($request in $featureShapeRequests)
         $purpose.source -ne "MANUAL" -or -not $purpose.required -or
         $comment.source -ne "MANUAL" -or -not $comment.nullable)
     {
-        throw "Shape snapshot does not cover inferred, required manual, and nullable manual attributes."
+        throw "Contract snapshot does not cover inferred, required manual, and nullable manual attributes."
     }
 }
-if (@($featureShapeRequests | Where-Object { $_.Body.public_version -gt 1 } |
+if (@($featureContractRequests | Where-Object { $_.Body.public_version -gt 1 } |
         Where-Object { @($_.Body.attributes[1].enum_values).Count -ne 4 }).Count -ne 0)
 {
     throw "A new public version did not receive its own attributes."
 }
 
-$zeroCatalogTenant = New-FeatureSeedTenant -Key "zero" -DefinitionCount 0 -ShapeVersionCount 1
-$beforeZeroShape = $script:shapeRequests.Count
+$zeroCatalogTenant = New-FeatureSeedTenant -Key "zero" -DefinitionCount 0 -ContractVersionCount 1
+$beforeZeroContract = $script:contractRequests.Count
 Add-SeedTenantAttributeDefinitions -Tenant $zeroCatalogTenant
-Add-SeedShapes -Tenant $zeroCatalogTenant -Random (New-SeedRandom 102)
-$zeroRequest = $script:shapeRequests[$beforeZeroShape]
+Add-SeedContracts -Tenant $zeroCatalogTenant -Random (New-SeedRandom 102)
+$zeroRequest = $script:contractRequests[$beforeZeroContract]
 if ($zeroCatalogTenant.AttributeDefinitions.Count -ne 0 -or
     @($zeroRequest.Body.tenant_attribute_bindings).Count -ne 0)
 {
     throw "Zero-definition tenant did not emit an exact empty binding list."
 }
 
-$capTenant = New-FeatureSeedTenant -Key "cap" -DefinitionCount 2 -ShapeVersionCount 100
+$capTenant = New-FeatureSeedTenant -Key "cap" -DefinitionCount 2 -ContractVersionCount 100
 Add-SeedTenantAttributeDefinitions -Tenant $capTenant
-Add-SeedShapes -Tenant $capTenant -Random (New-SeedRandom 103)
-if ($capTenant.ShapeVersions.Count -ne 100 -or $capTenant.Shapes.Count -ne 94)
+Add-SeedContracts -Tenant $capTenant -Random (New-SeedRandom 103)
+if ($capTenant.ContractVersions.Count -ne 100 -or $capTenant.Contracts.Count -ne 94)
 {
-    throw "Shape cap fixture is not exactly 100 Shapes across 94 names."
+    throw "Contract cap fixture is not exactly 100 Contracts across 94 names."
 }
 
-$shapeShareTenants = [ordered]@{
+$contractShareTenants = [ordered]@{
     feature = $featureTenant
     zero = $zeroCatalogTenant
     cap = $capTenant
 }
-$shapeShareDataset = [ordered]@{
-    ShapeShares = @(
+$contractShareDataset = [ordered]@{
+    ContractShares = @(
         @{ Owner = "feature"; Grantee = "zero"; VersionOrdinal = 0; Status = "ENABLED" },
         @{ Owner = "feature"; Grantee = "cap"; VersionOrdinal = -1; Status = "DISABLED" },
         @{ Owner = "feature"; Grantee = "feature"; VersionOrdinal = 0; ExpectedConflict = $true }
     )
 }
-$shapeShareRecords = @(Add-SeedShapeShares -Tenants $shapeShareTenants -Dataset $shapeShareDataset)
-if ($shapeShareRecords.Count -ne 3 -or $featureTenant.ShapeShares.Count -ne 2 -or
-    @($shapeShareRecords | Where-Object { $_.Status -eq "ENABLED" }).Count -ne 1 -or
-    @($shapeShareRecords | Where-Object { $_.Status -eq "DISABLED" }).Count -ne 1 -or
-    @($shapeShareRecords | Where-Object { $_.Status -eq "REJECTED_SELF_SHARE" }).Count -ne 1)
+$contractShareRecords = @(Add-SeedContractShares -Tenants $contractShareTenants -Dataset $contractShareDataset)
+if ($contractShareRecords.Count -ne 3 -or $featureTenant.ContractShares.Count -ne 2 -or
+    @($contractShareRecords | Where-Object { $_.Status -eq "ENABLED" }).Count -ne 1 -or
+    @($contractShareRecords | Where-Object { $_.Status -eq "DISABLED" }).Count -ne 1 -or
+    @($contractShareRecords | Where-Object { $_.Status -eq "REJECTED_SELF_SHARE" }).Count -ne 1)
 {
-    throw "Shape-share fixtures did not retain enabled, disabled, and rejected-self outcomes."
+    throw "Contract-share fixtures did not retain enabled, disabled, and rejected-self outcomes."
 }
-if ($script:shapeShareRequests.Count -ne 4 -or
-    @($script:shapeShareRequests | Where-Object { $_.Method -eq "PUT" }).Count -ne 3 -or
-    @($script:shapeShareRequests | Where-Object { $_.Method -eq "PATCH" }).Count -ne 1)
+if ($script:contractShareRequests.Count -ne 4 -or
+    @($script:contractShareRequests | Where-Object { $_.Method -eq "PUT" }).Count -ne 3 -or
+    @($script:contractShareRequests | Where-Object { $_.Method -eq "PATCH" }).Count -ne 1)
 {
-    throw "Shape-share API intent count is not three creates plus one exact status patch."
+    throw "Contract-share API intent count is not three creates plus one exact status patch."
 }
-$disabledSharePatch = @($script:shapeShareRequests | Where-Object { $_.Method -eq "PATCH" })[0]
+$disabledSharePatch = @($script:contractShareRequests | Where-Object { $_.Method -eq "PATCH" })[0]
 if ($disabledSharePatch.Body.status -ne "DISABLED" -or
     [string]::IsNullOrWhiteSpace($disabledSharePatch.Header["If-Match"]))
 {
-    throw "Disabled Shape share omitted its exact conditional status mutation."
+    throw "Disabled Contract share omitted its exact conditional status mutation."
 }
-$expectedExactIds = @($featureTenant.ShapeVersions[0].Id, $featureTenant.ShapeVersions[-1].Id)
-$persistedExactIds = @($shapeShareRecords | Where-Object { -not $_.ExpectedConflict } |
-    ForEach-Object { $_.ShapeId })
+$expectedExactIds = @($featureTenant.ContractVersions[0].Id, $featureTenant.ContractVersions[-1].Id)
+$persistedExactIds = @($contractShareRecords | Where-Object { -not $_.ExpectedConflict } |
+    ForEach-Object { $_.ContractId })
 if (($persistedExactIds -join ",") -ne ($expectedExactIds -join ","))
 {
-    throw "Shape shares did not use the Shape ids."
+    throw "Contract shares did not use the Contract ids."
 }
 
-Add-SeedMappings -Tenants $shapeShareTenants -ShareRecords $shapeShareRecords
+Add-SeedMappings -Tenants $contractShareTenants -ShareRecords $contractShareRecords
 $fromPartner = @($script:mappingRequests | Where-Object { $_.Tenant -eq "zero" })
 $raising = @($script:mappingRequests | Where-Object { $_.Body.on_raise })
 if ($featureTenant.Mappings.Count -ne 2 -or $capTenant.Mappings.Count -ne 4 -or
     $fromPartner.Count -ne 1 -or
-    $fromPartner[0].Body.source_shape_id -ne $featureTenant.ShapeVersions[0].Id -or
-    $fromPartner[0].Body.target_shape_id -ne $zeroCatalogTenant.ShapeVersions[0].Id -or
+    $fromPartner[0].Body.source_contract_id -ne $featureTenant.ContractVersions[0].Id -or
+    $fromPartner[0].Body.target_contract_id -ne $zeroCatalogTenant.ContractVersions[0].Id -or
     $fromPartner[0].Body.attributes.Contains("region") -or
     $raising.Count -ne 1 -or $raising[0].Body.on_raise -ne "REPORT")
 {
-    throw "Mappings do not cover a version upgrade, one that can raise and the Shape of a partner."
+    throw "Mappings do not cover a version upgrade, one that can raise and the Contract of a partner."
 }
 
 $featureTenant["AccessToken"] = "offline-token"
@@ -768,7 +768,7 @@ $documentResult = Invoke-SeedDocumentChunk -Tenant $featureTenant -Tenants $docu
     -Dataset $documentDataset -Seed 104 -StartOrdinal 0 -Count 12
 if ($documentResult.Sent -ne 12 -or $script:documentBodies.Count -ne 12)
 {
-    throw "Offline exact-Shape Document chunk did not persist all 12 mocked sends."
+    throw "Offline exact-Contract Document chunk did not persist all 12 mocked sends."
 }
 $script:documentExpiryFixture = $true
 $featureTenant.AccessToken = "expired-document-token"
@@ -801,8 +801,8 @@ if ((($recipientTenant.ReceivedTypes.RECIPIENT.Values | Measure-Object -Sum).Sum
 {
     throw "Document chunk did not record the received type of every accepted send."
 }
-$ownedExactIds = @($featureTenant.ShapeVersions | ForEach-Object { $_.Id })
-$currentExactIds = @($featureTenant.Shapes | ForEach-Object { $_.Versions[-1].Id })
+$ownedExactIds = @($featureTenant.ContractVersions | ForEach-Object { $_.Id })
+$currentExactIds = @($featureTenant.Contracts | ForEach-Object { $_.Versions[-1].Id })
 $sentExactIds = New-Object System.Collections.ArrayList
 $explicitNullSeen = $false
 $missingOptionalSeen = $false
@@ -810,9 +810,9 @@ $manualStringSeen = $false
 foreach ($body in $script:documentBodies)
 {
     if (($body.Keys -join ",") -ne
-        "recipients,cc,shape_id,attributes,data,delivery_guarantee" -or
-        $body.Contains("subject") -or $body.Contains("shape") -or $body.Contains("sender") -or
-        $body.shape_id -notin $ownedExactIds)
+        "recipients,cc,contract_id,attributes,data,delivery_guarantee" -or
+        $body.Contains("subject") -or $body.Contains("contract") -or $body.Contains("sender") -or
+        $body.contract_id -notin $ownedExactIds)
     {
         throw "Document body is not the exact owner-controlled subject-free envelope."
     }
@@ -826,7 +826,7 @@ foreach ($body in $script:documentBodies)
     {
         throw "Generated document_no does not satisfy the published attribute-value grammar."
     }
-    [void] $sentExactIds.Add($body.shape_id)
+    [void] $sentExactIds.Add($body.contract_id)
     if (-not $body.attributes.Contains("purpose") -or
         $body.attributes.purpose -notin @("STANDARD", "EXPRESS", "AUDIT") -or
         $body.attributes.Contains("document_no"))
@@ -841,10 +841,10 @@ foreach ($body in $script:documentBodies)
     }
     else { $missingOptionalSeen = $true }
 
-    $shapeVersion = @($featureTenant.ShapeVersions |
-        Where-Object { $_.Id -eq $body.shape_id })[0]
-    $template = @($script:SeedShapeCatalog |
-        Where-Object { $_.Name -eq $shapeVersion.TemplateName })[0]
+    $contractVersion = @($featureTenant.ContractVersions |
+        Where-Object { $_.Id -eq $body.contract_id })[0]
+    $template = @($script:SeedContractCatalog |
+        Where-Object { $_.Name -eq $contractVersion.TemplateName })[0]
     $pointerField = $template.AttributePointer.Substring(1)
     if (-not $body.data.ContainsKey($pointerField))
     {
@@ -877,7 +877,7 @@ if ($featureTenant.DefaultStreamId -ne "stream-Inbox" -or $script:streamPatches.
 {
     throw "Stream phase did not open the three starting Streams and grant the Inbox to own and shared identities."
 }
-$emptyTenant = New-FeatureSeedTenant -Key "empty" -DefinitionCount 0 -ShapeVersionCount 0
+$emptyTenant = New-FeatureSeedTenant -Key "empty" -DefinitionCount 0 -ContractVersionCount 0
 Add-SeedPovs -Tenant $emptyTenant
 Add-SeedPovGrants -Tenant $emptyTenant
 if ($emptyTenant.Povs.Count -ne 0 -or $null -ne $emptyTenant.DefaultPovId)
@@ -887,9 +887,9 @@ if ($emptyTenant.Povs.Count -ne 0 -or $null -ne $emptyTenant.DefaultPovId)
 $derivedPovs = @($script:povRequests | Where-Object { $_.Body.include_mappable })
 $typedPovs = @($script:povRequests | Where-Object { -not $_.Body.include_mappable })
 if ($derivedPovs.Count -ne 1 -or -not $derivedPovs[0].Body.convert_to_target -or
-    @($featureTenant.Mappings | Where-Object { $_.target_shape_id -eq $derivedPovs[0].Body.shape_id }).Count -eq 0)
+    @($featureTenant.Mappings | Where-Object { $_.target_contract_id -eq $derivedPovs[0].Body.contract_id }).Count -eq 0)
 {
-    throw "POV seed did not create one converting POV on a Shape that has mappings."
+    throw "POV seed did not create one converting POV on a Contract that has mappings."
 }
 if ($featureTenant.Povs.Count -ne $featureTenant.Definition["Povs"] -or
     $typedPovs.Count -ne $script:SeedPovCatalog.Count)
@@ -898,14 +898,14 @@ if ($featureTenant.Povs.Count -ne $featureTenant.Definition["Povs"] -or
 }
 $seenAttributeOps = New-Object System.Collections.ArrayList
 $partitionTypes = @{ "partition-received" = @("busy-received-type", "rare-received-type"); "partition-sent" = $ownedExactIds; "partition-cc" = $ownedExactIds }
-if ($script:povRequests[0].Body.shape_id -ne "busy-received-type")
+if ($script:povRequests[0].Body.contract_id -ne "busy-received-type")
 {
     throw "The first received POV does not read the busiest received type."
 }
 foreach ($request in $typedPovs)
 {
     if ($request.Body.convert_to_target -ne $false) { throw "A typed POV must not convert." }
-    if ($request.Body.shape_id -notin $partitionTypes[$request.Body.partition_id])
+    if ($request.Body.contract_id -notin $partitionTypes[$request.Body.partition_id])
     {
         throw "POV type is neither owned nor received by the tenant."
     }
@@ -935,9 +935,9 @@ if ((@($seenAttributeOps | Sort-Object -Unique) -join ",") -ne ($expectedOps -jo
     throw "POV seed did not cover all five attribute operators."
 }
 $povJson = ConvertTo-SeedJson @($script:povRequests | ForEach-Object { $_.Body.filter })
-if ($povJson -match '"field":"(doc_shape|doc_subject)"' -or $povJson -match '"subject"')
+if ($povJson -match '"field":"(doc_contract|doc_subject)"' -or $povJson -match '"subject"')
 {
-    throw "POV seed retained a text Shape or document-subject field."
+    throw "POV seed retained a text Contract or document-subject field."
 }
 
 $script:queueReadRequests.Clear()
@@ -1039,9 +1039,9 @@ $tenant = [ordered]@{
         State = "REQUESTED"; RecordName = "_schemalane-challenge.requested.example.test"
         ChallengeExpiresAt = "2027-05-01T00:00:00Z"
     }); Roles = @(); Povs = @(); Streams = @(); Groups = @(); CapHits = @()
-    Shapes = @($featureTenant.Shapes[0])
-    ShapeVersions = @($featureTenant.ShapeVersions[0])
-    ShapeShares = @($featureTenant.ShapeShares[0])
+    Contracts = @($featureTenant.Contracts[0])
+    ContractVersions = @($featureTenant.ContractVersions[0])
+    ContractShares = @($featureTenant.ContractShares[0])
     Mappings = @($featureTenant.Mappings[0])
     AttributeDefinitions = @($featureTenant.AttributeDefinitions[0])
     PublishedAddresses = @(); Credentialed = @();
@@ -1060,7 +1060,7 @@ $tenants = [ordered]@{ fixture = $tenant }
 $temporaryManifest = Join-Path ([IO.Path]::GetTempPath()) ("seed-contract-{0}.json" -f [Guid]::NewGuid())
 try
 {
-    Export-SeedManifest -Tenants $tenants -ShareRecords $shapeShareRecords -Password "local-test-password" `
+    Export-SeedManifest -Tenants $tenants -ShareRecords $contractShareRecords -Password "local-test-password" `
         -Path $temporaryManifest -BaseUrl "http://localhost:8080/api" | Out-Null
     $manifestText = Get-Content -LiteralPath $temporaryManifest -Raw -Encoding UTF8
     $manifest = $manifestText | ConvertFrom-Json
@@ -1084,16 +1084,16 @@ try
     {
         throw "Manifest DOMAIN projection is incomplete or contains one-time verification material."
     }
-    if ($manifest.tenants[0].shape_versions[0].id -ne $featureTenant.ShapeVersions[0].Id -or
+    if ($manifest.tenants[0].contract_versions[0].id -ne $featureTenant.ContractVersions[0].Id -or
         $manifest.tenants[0].attribute_definitions[0].stable_id -ne
             $featureTenant.AttributeDefinitions[0].StableId -or
-        $manifest.tenants[0].counts.shapes -ne 1 -or
-        $manifest.tenants[0].counts.shape_lineages -ne 1 -or
+        $manifest.tenants[0].counts.contracts -ne 1 -or
+        $manifest.tenants[0].counts.contract_lineages -ne 1 -or
         $manifest.tenants[0].counts.mappings -ne 1 -or
-        $manifest.tenants[0].mappings[0].source_shape_id -ne $featureTenant.ShapeVersions[0].Id -or
-        @($manifest.shares | Where-Object { $_.Kind -eq "SHAPE" }).Count -ne 3)
+        $manifest.tenants[0].mappings[0].source_contract_id -ne $featureTenant.ContractVersions[0].Id -or
+        @($manifest.shares | Where-Object { $_.Kind -eq "CONTRACT" }).Count -ne 3)
     {
-        throw "Manifest omitted exact Shape versions, tenant definitions, or Shape-share outcomes."
+        throw "Manifest omitted exact Contract versions, tenant definitions, or Contract-share outcomes."
     }
 }
 finally
@@ -1104,4 +1104,4 @@ finally
     }
 }
 
-Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact migration inventory and DOMAIN guards, zero-to-two tenant definitions, public Shape versions and one edit, exact 100-Shape accounting, enabled/disabled/self-rejected exact Shape shares, three kinds of mappings, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."
+Write-Host "Seed contract tests passed: syntax, IPv4 loopback routing, exact migration inventory and DOMAIN guards, zero-to-two tenant definitions, public Contract versions and one edit, exact 100-Contract accounting, enabled/disabled/self-rejected exact Contract shares, three kinds of mappings, grammar-valid subject-free Document sends with rejected-send failure and expiry replay, typed POVs with received and owned types, eq/in/exists/is_missing/is_null POV V2 filters with queue probes, manifest ids, DOMAIN lifecycle/create/claimed/no-secret proofs, Fast/Full credential mix, AK/O2 rotation/history assertions, password-null expiry, and secret safety."

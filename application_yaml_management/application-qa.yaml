@@ -172,7 +172,7 @@ app:
         # Local seed payloads stay in Postgres. A zero threshold sends every tiny fixture body
         # through real S3 and turns ~700 writes into a 25+ minute network benchmark.
         db-storage-threshold-bytes: 10485760
-        shape-cache-ttl: PT30S
+        contract-cache-ttl: PT30S
         alias-cache-ttl: PT5M
         acceptance:
             preparation-bytes: 805306368

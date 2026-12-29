@@ -1,6 +1,6 @@
 # Phase implementations for the UI volume seed.
 #
-# Ordering is not cosmetic. Within a tenant: aliases -> roles -> shapes -> identities ->
+# Ordering is not cosmetic. Within a tenant: aliases -> roles -> contracts -> identities ->
 # credentials -> grants -> groups. POVs follow the documents, because a POV needs access to its type. Across tenants: every tenant finishes its own graph before any
 # cross-tenant phase runs, because shares and party groups consume foreign ids.
 #
@@ -216,9 +216,9 @@ function Invoke-SeedPhaseTenants
             Povs            = New-Object System.Collections.ArrayList
             Streams         = New-Object System.Collections.ArrayList
             AttributeDefinitions = New-Object System.Collections.ArrayList
-            Shapes          = New-Object System.Collections.ArrayList
-            ShapeVersions   = New-Object System.Collections.ArrayList
-            ShapeShares     = New-Object System.Collections.ArrayList
+            Contracts       = New-Object System.Collections.ArrayList
+            ContractVersions   = New-Object System.Collections.ArrayList
+            ContractShares  = New-Object System.Collections.ArrayList
             Mappings        = New-Object System.Collections.ArrayList
             Identities      = New-Object System.Collections.ArrayList
             Groups          = New-Object System.Collections.ArrayList
@@ -437,7 +437,7 @@ function Add-SeedTenantAttributeDefinitions
     }
 }
 
-function New-SeedShapeBody
+function New-SeedContractBody
 {
     param($Tenant, $Template, [string] $Name, [int] $PublicVersion = 1)
 
@@ -493,17 +493,17 @@ function New-SeedShapeBody
     }
 }
 
-function Add-SeedShapes
+function Add-SeedContracts
 {
     param($Tenant, $Random)
 
     $definition = $Tenant.Definition
-    $catalog = $script:SeedShapeCatalog
-    $targetVersionCount = [int] $definition.Shapes
+    $catalog = $script:SeedContractCatalog
+    $targetVersionCount = [int] $definition.Contracts
     if ($targetVersionCount -eq 0) { return }
 
-    # Up to three names exist in three public versions. Every public version is a Shape of its own, so
-    # the configured volume is the number of Shapes and not the number of names.
+    # Up to three names exist in three public versions. Every public version is a Contract of its own, so
+    # the configured volume is the number of Contracts and not the number of names.
     $nameCount = if ($targetVersionCount -ge 9)
     {
         $targetVersionCount - 6
@@ -527,13 +527,13 @@ function Add-SeedShapes
         $versions = New-Object System.Collections.ArrayList
         for ($publicVersion = 1; $publicVersion -le $publicVersions; $publicVersion++)
         {
-            $body = New-SeedShapeBody -Tenant $Tenant -Template $template -Name $name -PublicVersion $publicVersion
-            $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape" -Method POST `
-                -Route "/shapes/" -Body $body -AllowStatus @(409, 422)
-            if (-not $result.Ok) { throw "Shape create failed for '$name' v$publicVersion with status $($result.Status)." }
+            $body = New-SeedContractBody -Tenant $Tenant -Template $template -Name $name -PublicVersion $publicVersion
+            $result = Invoke-SeedTenantApi -Tenant $Tenant -Context "contract" -Method POST `
+                -Route "/contracts/" -Body $body -AllowStatus @(409, 422)
+            if (-not $result.Ok) { throw "Contract create failed for '$name' v$publicVersion with status $($result.Status)." }
 
             $created = [pscustomobject]@{
-                # `id` names the Shape in every route and body; `version_id` only names one edit of it.
+                # `id` names the Contract in every route and body; `version_id` only names one edit of it.
                 Id            = $result.Json.id
                 VersionId     = $result.Json.version_id
                 PublicVersion = $result.Json.public_version
@@ -543,39 +543,39 @@ function Add-SeedShapes
                 ETag          = $result.ETag
             }
             [void] $versions.Add($created)
-            [void] $Tenant.ShapeVersions.Add($created)
+            [void] $Tenant.ContractVersions.Add($created)
 
-            if ($i -eq 0 -and $publicVersion -eq 1) { Edit-SeedShape -Tenant $Tenant -Shape $created -Body $body }
+            if ($i -eq 0 -and $publicVersion -eq 1) { Edit-SeedContract -Tenant $Tenant -Contract $created -Body $body }
         }
-        [void] $Tenant.Shapes.Add([pscustomobject]@{
+        [void] $Tenant.Contracts.Add([pscustomobject]@{
             Name = $name; TemplateName = $template.Name; Versions = $versions
         })
     }
 
-    if ($Tenant.ShapeVersions.Count -ne $targetVersionCount)
+    if ($Tenant.ContractVersions.Count -ne $targetVersionCount)
     {
-        throw ("Tenant '{0}' created {1}/{2} Shapes." -f `
-            $Tenant.Key, $Tenant.ShapeVersions.Count, $targetVersionCount)
+        throw ("Tenant '{0}' created {1}/{2} Contracts." -f `
+            $Tenant.Key, $Tenant.ContractVersions.Count, $targetVersionCount)
     }
 }
 
-function Edit-SeedShape
+function Edit-SeedContract
 {
-    # Gives one Shape per tenant a history. Its id stays, its version_id changes.
-    param($Tenant, $Shape, $Body)
+    # Gives one Contract per tenant a history. Its id stays, its version_id changes.
+    param($Tenant, $Contract, $Body)
 
     $edit = [ordered]@{}
     foreach ($key in $Body.Keys) { $edit[$key] = $Body[$key] }
     $edit["description"] = "{0} (rivista)" -f $Body.description
     $edit["status"] = "ENABLED"
-    $edited = Invoke-SeedTenantApi -Tenant $Tenant -Context "shape edit" -Method PATCH `
-        -Route ("/shapes/{0}" -f $Shape.Id) -Body $edit -Header @{ "If-Match" = $Shape.ETag }
-    if (-not $edited.Ok -or $edited.Json.id -ne $Shape.Id -or $edited.Json.version_id -eq $Shape.VersionId)
+    $edited = Invoke-SeedTenantApi -Tenant $Tenant -Context "contract edit" -Method PATCH `
+        -Route ("/contracts/{0}" -f $Contract.Id) -Body $edit -Header @{ "If-Match" = $Contract.ETag }
+    if (-not $edited.Ok -or $edited.Json.id -ne $Contract.Id -or $edited.Json.version_id -eq $Contract.VersionId)
     {
-        throw "Shape edit of '$($Shape.Name)' did not keep the id and add a version."
+        throw "Contract edit of '$($Contract.Name)' did not keep the id and add a version."
     }
-    $Shape.VersionId = $edited.Json.version_id
-    $Shape.ETag = $edited.ETag
+    $Contract.VersionId = $edited.Json.version_id
+    $Contract.ETag = $edited.ETag
 }
 
 function Add-SeedIdentities
@@ -980,7 +980,7 @@ function Invoke-SeedPhaseTenantGraph
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 3/9 - per-tenant graph (aliases, roles, attributes, shapes, identities, grants, groups)"
+    Write-SeedPhase "Phase 3/9 - per-tenant graph (aliases, roles, attributes, contracts, identities, grants, groups)"
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
@@ -989,15 +989,15 @@ function Invoke-SeedPhaseTenantGraph
         Add-SeedAliases     -Tenant $tenant -Random $random
         Add-SeedRoles       -Tenant $tenant -Random $random
         Add-SeedTenantAttributeDefinitions -Tenant $tenant
-        Add-SeedShapes      -Tenant $tenant -Random $random
+        Add-SeedContracts   -Tenant $tenant -Random $random
         Add-SeedIdentities  -Tenant $tenant -Dataset $Dataset -Random $random -Password $Password
         Add-SeedCredentials -Tenant $tenant -Dataset $Dataset -Password $Password
         Add-SeedLocalGrants -Tenant $tenant -Random $random
         Add-SeedGroups      -Tenant $tenant -Random $random -AllTenants $Tenants
 
-        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} shapes {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
+        Write-SeedStep ("{0,-10} aliases {1,-3} roles {2,-4} attrs {3} contracts {4,-3} identities {5,-4} groups {6,-4} caps-hit {7}" -f `
             $key, $tenant.Aliases.Count, $tenant.Roles.Count, $tenant.AttributeDefinitions.Count, `
-            $tenant.ShapeVersions.Count, $tenant.Identities.Count, `
+            $tenant.ContractVersions.Count, $tenant.Identities.Count, `
             $tenant.Groups.Count, $tenant.CapHits.Count)
     }
 }
@@ -1418,7 +1418,7 @@ SELECT 1 FROM de_schema.fn_alias_transition(
 # Phase 5 - cross-tenant
 # ---------------------------------------------------------------------------------------------
 
-function Add-SeedShapeShares
+function Add-SeedContractShares
 {
     param(
         [Parameter(Mandatory = $true)] $Tenants,
@@ -1426,29 +1426,29 @@ function Add-SeedShapeShares
     )
 
     $records = New-Object System.Collections.ArrayList
-    foreach ($fixture in $Dataset.ShapeShares)
+    foreach ($fixture in $Dataset.ContractShares)
     {
         if (-not $Tenants.Contains($fixture.Owner) -or -not $Tenants.Contains($fixture.Grantee))
         {
-            throw "Shape-share fixture references a missing tenant: $($fixture.Owner) -> $($fixture.Grantee)."
+            throw "Contract-share fixture references a missing tenant: $($fixture.Owner) -> $($fixture.Grantee)."
         }
         $owner = $Tenants[$fixture.Owner]
         $grantee = $Tenants[$fixture.Grantee]
-        if ($owner.ShapeVersions.Count -eq 0)
+        if ($owner.ContractVersions.Count -eq 0)
         {
-            throw "Shape-share owner '$($fixture.Owner)' has no Shapes."
+            throw "Contract-share owner '$($fixture.Owner)' has no Contracts."
         }
 
         $ordinal = [int] $fixture.VersionOrdinal
-        if ($ordinal -lt 0) { $ordinal = $owner.ShapeVersions.Count - 1 }
-        if ($ordinal -lt 0 -or $ordinal -ge $owner.ShapeVersions.Count)
+        if ($ordinal -lt 0) { $ordinal = $owner.ContractVersions.Count - 1 }
+        if ($ordinal -lt 0 -or $ordinal -ge $owner.ContractVersions.Count)
         {
-            throw ("Shape-share ordinal {0} is outside owner '{1}' inventory of {2} Shapes." -f `
-                $fixture.VersionOrdinal, $fixture.Owner, $owner.ShapeVersions.Count)
+            throw ("Contract-share ordinal {0} is outside owner '{1}' inventory of {2} Contracts." -f `
+                $fixture.VersionOrdinal, $fixture.Owner, $owner.ContractVersions.Count)
         }
-        $shapeVersion = $owner.ShapeVersions[$ordinal]
-        $route = "/shapes/{0}/shares/{1}" -f $shapeVersion.Id, $grantee.TenantId
-        $created = Invoke-SeedTenantApi -Tenant $owner -Context "shape share" -Method PUT `
+        $contractVersion = $owner.ContractVersions[$ordinal]
+        $route = "/contracts/{0}/shares/{1}" -f $contractVersion.Id, $grantee.TenantId
+        $created = Invoke-SeedTenantApi -Tenant $owner -Context "contract share" -Method PUT `
             -Route $route -Header @{ "If-None-Match" = "*" } -AllowStatus @(409, 412, 428)
 
         $expectsConflict = $fixture.Contains("ExpectedConflict") -and [bool] $fixture.ExpectedConflict
@@ -1456,49 +1456,49 @@ function Add-SeedShapeShares
         {
             if ($created.Ok -or $created.Status -ne 409)
             {
-                throw ("Self Shape-share fixture expected 409 but received {0}." -f $created.Status)
+                throw ("Self Contract-share fixture expected 409 but received {0}." -f $created.Status)
             }
             [void] $records.Add([pscustomobject]@{
-                Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+                Kind = "CONTRACT"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
                 OwnerKey = $owner.Key; GranteeKey = $grantee.Key
-                ShapeId = $shapeVersion.Id
-                ShapeVersion = $shapeVersion.PublicVersion; Status = "REJECTED_SELF_SHARE"
+                ContractId = $contractVersion.Id
+                ContractVersion = $contractVersion.PublicVersion; Status = "REJECTED_SELF_SHARE"
                 ExpectedConflict = $true; ETag = $null
             })
             continue
         }
         if (-not $created.Ok)
         {
-            throw ("Shape share {0} -> {1} for {2} failed with status {3}." -f `
-                $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $created.Status)
+            throw ("Contract share {0} -> {1} for {2} failed with status {3}." -f `
+                $fixture.Owner, $fixture.Grantee, $contractVersion.Id, $created.Status)
         }
 
         $current = $created
         $status = "ENABLED"
         if ($fixture.Status -eq "DISABLED")
         {
-            $current = Invoke-SeedTenantApi -Tenant $owner -Context "shape share disable" `
+            $current = Invoke-SeedTenantApi -Tenant $owner -Context "contract share disable" `
                 -Method PATCH -Route ("{0}/status" -f $route) -Body @{ status = "DISABLED" } `
                 -Header @{ "If-Match" = $created.ETag } -AllowStatus @(409, 412, 422, 428)
             if (-not $current.Ok)
             {
-                throw ("Shape share disable {0} -> {1} for {2} failed with status {3}." -f `
-                    $fixture.Owner, $fixture.Grantee, $shapeVersion.Id, $current.Status)
+                throw ("Contract share disable {0} -> {1} for {2} failed with status {3}." -f `
+                    $fixture.Owner, $fixture.Grantee, $contractVersion.Id, $current.Status)
             }
             $status = "DISABLED"
         }
 
         $record = [pscustomobject]@{
-            Kind = "SHAPE"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
+            Kind = "CONTRACT"; Owner = $owner.DisplayName; Grantee = $grantee.DisplayName
             OwnerKey = $owner.Key; GranteeKey = $grantee.Key
-            ShapeId = $shapeVersion.Id
-            ShapeVersion = $shapeVersion.PublicVersion; Status = $status
+            ContractId = $contractVersion.Id
+            ContractVersion = $contractVersion.PublicVersion; Status = $status
             ExpectedConflict = $false; ETag = $current.ETag
         }
-        [void] $owner.ShapeShares.Add($record)
+        [void] $owner.ContractShares.Add($record)
         [void] $records.Add($record)
-        Write-SeedStep ("shape {0} v{1} {2} -> {3} ({4})" -f `
-            $shapeVersion.Name, $shapeVersion.PublicVersion, $fixture.Owner, $fixture.Grantee, $status)
+        Write-SeedStep ("contract {0} v{1} {2} -> {3} ({4})" -f `
+            $contractVersion.Name, $contractVersion.PublicVersion, $fixture.Owner, $fixture.Grantee, $status)
     }
     return $records
 }
@@ -1533,8 +1533,8 @@ function Add-SeedMapping
     param($Tenant, $Source, $Target, [string] $Description, $Body, [string] $OnRaise)
 
     $request = [ordered]@{
-        source_shape_id = $Source.Id
-        target_shape_id = $Target.Id
+        source_contract_id = $Source.Id
+        target_contract_id = $Target.Id
         description     = $Description
         on_raise        = $(if ($OnRaise) { $OnRaise } else { $null })
         body            = $Body
@@ -1548,7 +1548,7 @@ function Add-SeedMapping
         throw "Mapping '$Description' of '$($Tenant.Key)' has an unexpected can_raise."
     }
     [void] $Tenant.Mappings.Add([ordered]@{
-        id = $result.Json.id; source_shape_id = $Source.Id; target_shape_id = $Target.Id
+        id = $result.Json.id; source_contract_id = $Source.Id; target_contract_id = $Target.Id
         source_name = $Source.Name; target_name = $Target.Name; can_raise = [bool] $OnRaise
     })
 }
@@ -1557,21 +1557,21 @@ function Add-SeedMappings
 {
     <#
     Three kinds, so that the list shows each: a version upgrade that cannot fail, an order turned into a
-    confirmation that can raise, and the Shape of a partner turned into the own one.
+    confirmation that can raise, and the Contract of a partner turned into the own one.
     #>
     param($Tenants, $ShareRecords)
 
     foreach ($key in $Tenants.Keys)
     {
         $tenant = $Tenants[$key]
-        foreach ($shape in @($tenant.Shapes | Where-Object { $_.Versions.Count -gt 1 }))
+        foreach ($contract in @($tenant.Contracts | Where-Object { $_.Versions.Count -gt 1 }))
         {
-            Add-SeedMapping -Tenant $tenant -Source $shape.Versions[0] -Target $shape.Versions[1] `
-                -Description ("{0}: da v1 a v2" -f $shape.Name) -Body @{ get = "" } -OnRaise ""
+            Add-SeedMapping -Tenant $tenant -Source $contract.Versions[0] -Target $contract.Versions[1] `
+                -Description ("{0}: da v1 a v2" -f $contract.Name) -Body @{ get = "" } -OnRaise ""
         }
 
-        $order = $tenant.Shapes | Where-Object { $_.TemplateName -eq "Ordine di Acquisto" } | Select-Object -First 1
-        $reply = $tenant.Shapes | Where-Object { $_.TemplateName -eq "Conferma Ordine" } | Select-Object -First 1
+        $order = $tenant.Contracts | Where-Object { $_.TemplateName -eq "Ordine di Acquisto" } | Select-Object -First 1
+        $reply = $tenant.Contracts | Where-Object { $_.TemplateName -eq "Conferma Ordine" } | Select-Object -First 1
         if ($order -and $reply)
         {
             Add-SeedMapping -Tenant $tenant -Source $order.Versions[0] -Target $reply.Versions[0] `
@@ -1583,12 +1583,12 @@ function Add-SeedMappings
         }
     }
 
-    foreach ($record in @($ShareRecords | Where-Object { $_.Kind -eq "SHAPE" -and $_.Status -eq "ENABLED" }))
+    foreach ($record in @($ShareRecords | Where-Object { $_.Kind -eq "CONTRACT" -and $_.Status -eq "ENABLED" }))
     {
-        $source = $Tenants[$record.OwnerKey].ShapeVersions | Where-Object { $_.Id -eq $record.ShapeId } |
+        $source = $Tenants[$record.OwnerKey].ContractVersions | Where-Object { $_.Id -eq $record.ContractId } |
             Select-Object -First 1
         $grantee = $Tenants[$record.GranteeKey]
-        $target = $grantee.Shapes | Where-Object { $_.TemplateName -eq $source.TemplateName } | Select-Object -First 1
+        $target = $grantee.Contracts | Where-Object { $_.TemplateName -eq $source.TemplateName } | Select-Object -First 1
         if (-not $target) { continue }
         Add-SeedMapping -Tenant $grantee -Source $source -Target $target.Versions[0] `
             -Description ("{0} di {1}" -f $source.Name, $record.Owner) -Body @{ get = "" } -OnRaise ""
@@ -1608,11 +1608,11 @@ function Invoke-SeedPhaseCrossTenant
         [Parameter(Mandatory = $true)] [int] $Seed
     )
 
-    Write-SeedPhase "Phase 5/9 - Shape shares, identity shares, foreign grants and party groups"
+    Write-SeedPhase "Phase 5/9 - Contract shares, identity shares, foreign grants and party groups"
     $random = New-SeedRandom ($Seed + 977)
     $records = New-Object System.Collections.ArrayList
 
-    foreach ($record in @(Add-SeedShapeShares -Tenants $Tenants -Dataset $Dataset))
+    foreach ($record in @(Add-SeedContractShares -Tenants $Tenants -Dataset $Dataset))
     {
         [void] $records.Add($record)
     }
@@ -1836,19 +1836,19 @@ function New-SeedDocumentPayload
 function New-SeedDocumentAttributes
 {
     param(
-        [Parameter(Mandatory = $true)] $ShapeVersion,
+        [Parameter(Mandatory = $true)] $ContractVersion,
         [Parameter(Mandatory = $true)] [int] $Ordinal
     )
 
     $snapshotKeys = @{}
-    foreach ($definition in @($ShapeVersion.Attributes))
+    foreach ($definition in @($ContractVersion.Attributes))
     {
         $snapshotKeys[[string] $definition.key] = $definition
     }
     if (-not $snapshotKeys.ContainsKey("purpose") -or
         -not $snapshotKeys.ContainsKey("document_no"))
     {
-        throw "Shape '$($ShapeVersion.Id)' lacks the required seed attribute snapshot."
+        throw "Contract '$($ContractVersion.Id)' lacks the required seed attribute snapshot."
     }
 
     # Keys are inserted in frozen ASCII order. `document_no` is deliberately absent: its value is
@@ -1886,9 +1886,9 @@ function Invoke-SeedDocumentChunk
 
     Add-Type -AssemblyName System.Net.Http
     $random = New-SeedRandom ($Seed + 4231 + $Tenant.Key.GetHashCode() + ($StartOrdinal * 7919))
-    if ($Tenant.ShapeVersions.Count -eq 0 -and $Count -gt 0)
+    if ($Tenant.ContractVersions.Count -eq 0 -and $Count -gt 0)
     {
-        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an own Shape."
+        throw "Tenant '$($Tenant.Key)' cannot send $Count documents without an own Contract."
     }
     $recipientPool = New-Object System.Collections.ArrayList
     $weights = $Dataset.TrafficWeights[$Tenant.Key]
@@ -1921,7 +1921,7 @@ function Invoke-SeedDocumentChunk
             $ordinal = $StartOrdinal + $i + 1
             # Cycle across the retained exact-version inventory so old immutable snapshots are
             # exercised deterministically instead of always sending with the current lineage head.
-            $shapeVersion = $Tenant.ShapeVersions[($ordinal - 1) % $Tenant.ShapeVersions.Count]
+            $contractVersion = $Tenant.ContractVersions[($ordinal - 1) % $Tenant.ContractVersions.Count]
 
         $recipientCount = 1
         $roll = $random.Next(0, 100)
@@ -1954,13 +1954,13 @@ function Invoke-SeedDocumentChunk
             }
         }
 
-        $data = New-SeedDocumentPayload -TemplateName $shapeVersion.TemplateName `
+        $data = New-SeedDocumentPayload -TemplateName $contractVersion.TemplateName `
             -Random $random -Ordinal $ordinal
         $body = [ordered]@{
             recipients         = $recipients.ToArray()
             cc                 = $cc.ToArray()
-            shape_id           = $shapeVersion.Id
-            attributes         = (New-SeedDocumentAttributes -ShapeVersion $shapeVersion -Ordinal $ordinal)
+            contract_id        = $contractVersion.Id
+            attributes         = (New-SeedDocumentAttributes -ContractVersion $contractVersion -Ordinal $ordinal)
             data               = $data
             # Volume fixtures must persist. Strict guarantees intentionally reject unresolved
             # party lines and create no UI-visible row; those failure contracts belong in API
@@ -2007,7 +2007,7 @@ function Invoke-SeedDocumentChunk
                 if ($recipients.Contains($receiver.CanonicalAlias)) { $role = "RECIPIENT" }
                 elseif ($cc.Contains($receiver.CanonicalAlias)) { $role = "CC" }
                 else { continue }
-                $receiver.ReceivedTypes[$role][$shapeVersion.Id] = 1 + $receiver.ReceivedTypes[$role][$shapeVersion.Id]
+                $receiver.ReceivedTypes[$role][$contractVersion.Id] = 1 + $receiver.ReceivedTypes[$role][$contractVersion.Id]
             }
         }
     }
@@ -2043,9 +2043,9 @@ function Invoke-SeedPhaseDocuments
         $target = $tenant.Definition.Sends
         $sentByTenant[$key] = 0
         if ($target -le 0) { continue }
-        if ($tenant.Shapes.Count -eq 0)
+        if ($tenant.Contracts.Count -eq 0)
         {
-            Write-SeedWarn "$key has no shape of its own; skipping its sends"
+            Write-SeedWarn "$key has no contract of its own; skipping its sends"
             continue
         }
         for ($start = 0; $start -lt $target; $start += $chunkSize)
@@ -2124,7 +2124,7 @@ function Get-SeedPovTypes
                 ForEach-Object { $_.Key })
         }
     }
-    return @($Tenant.ShapeVersions | ForEach-Object { $_.Id })
+    return @($Tenant.ContractVersions | ForEach-Object { $_.Id })
 }
 
 function Add-SeedPovs
@@ -2161,7 +2161,7 @@ function Add-SeedPovs
             from_datetime = (Get-SeedIsoNow -AddMonths (-1 * $template.Months))
             to_datetime   = (Get-SeedIsoNow -AddMonths 12)
             partition_id  = $partitionByPath[$rolePaths[[string] $template.TenantRole]]
-            shape_id      = $type
+            contract_id   = $type
             include_mappable  = $false
             convert_to_target = $false
             filter        = (New-SeedPovFilter -Template $template)
@@ -2171,23 +2171,23 @@ function Add-SeedPovs
         if (-not $result.Ok) { [void] $Tenant.CapHits.Add("pov=$($result.Status)"); break }
         [void] $Tenant.Povs.Add([pscustomobject]@{
             Id = $result.Json.id; Name = $name; TenantRole = $template.TenantRole
-            ShapeId = $type
+            ContractId = $type
             Filter = $body.filter
         })
     }
     if ($target -lt $definition.Povs) { Add-SeedDerivedPov -Tenant $Tenant -PartitionId $partitionByPath["received"] }
 }
 
-# One POV that reads every Shape mapped to an own one and converts the documents, on the Shape that gets the most of them.
+# One POV that reads every Contract mapped to an own one and converts the documents, on the Contract that gets the most of them.
 function Add-SeedDerivedPov
 {
     param($Tenant, [string] $PartitionId)
 
     $received = $Tenant.ReceivedTypes.RECIPIENT
-    $target = @($Tenant.Mappings) | Group-Object { $_.target_shape_id } |
+    $target = @($Tenant.Mappings) | Group-Object { $_.target_contract_id } |
         Sort-Object -Property @{ Descending = $true; Expression = {
             $documents = 0
-            foreach ($mapping in $_.Group) { $documents += [int] $received[[string] $mapping.source_shape_id] }
+            foreach ($mapping in $_.Group) { $documents += [int] $received[[string] $mapping.source_contract_id] }
             $documents
         } }, @{ Expression = "Count"; Descending = $true }, Name | Select-Object -First 1
     if ($null -eq $target) { return }
@@ -2200,7 +2200,7 @@ function Add-SeedDerivedPov
         from_datetime     = (Get-SeedIsoNow -AddMonths -36)
         to_datetime       = (Get-SeedIsoNow -AddMonths 12)
         partition_id      = $PartitionId
-        shape_id          = $target.Name
+        contract_id       = $target.Name
         include_mappable  = $true
         convert_to_target = $true
         filter            = $filter
@@ -2209,7 +2209,7 @@ function Add-SeedDerivedPov
         -Route "/povs/" -Body $body -AllowStatus @(409, 422)
     if (-not $result.Ok) { [void] $Tenant.CapHits.Add("derived pov=$($result.Status)"); return }
     [void] $Tenant.Povs.Add([pscustomobject]@{
-        Id = $result.Json.id; Name = $name; TenantRole = "RECIPIENT"; ShapeId = $target.Name; Filter = $filter
+        Id = $result.Json.id; Name = $name; TenantRole = "RECIPIENT"; ContractId = $target.Name; Filter = $filter
     })
 }
 
@@ -2556,10 +2556,10 @@ function Export-SeedManifest
                 roles = $tenant.Roles.Count + 2
                 povs = $tenant.Povs.Count
                 streams = $tenant.Streams.Count
-                shapes = $tenant.ShapeVersions.Count
-                shape_lineages = $tenant.Shapes.Count
+                contracts = $tenant.ContractVersions.Count
+                contract_lineages = $tenant.Contracts.Count
                 tenant_attribute_definitions = $tenant.AttributeDefinitions.Count
-                shape_shares = $tenant.ShapeShares.Count
+                contract_shares = $tenant.ContractShares.Count
                 mappings = $tenant.Mappings.Count
                 identities = $tenant.Identities.Count + 1
                 groups = $tenant.Groups.Count
@@ -2590,7 +2590,7 @@ function Export-SeedManifest
                 }
             })
             mappings = @($tenant.Mappings)
-            shape_versions = @($tenant.ShapeVersions | ForEach-Object {
+            contract_versions = @($tenant.ContractVersions | ForEach-Object {
                 [ordered]@{
                     id = $_.Id
                     version_id = $_.VersionId

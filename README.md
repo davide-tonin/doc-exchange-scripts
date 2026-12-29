@@ -50,7 +50,7 @@ All three documents currently enable case-insensitive enum intake
 `qa-db-reset.ps1` refuses to clean a target other than the exact local QA URL.
 
 `seed-ui.ps1` performs that clean reset and then fills the database with the full UI dataset
-through the real public API: ten interlinked tenants with aliases, roles, POVs, Streams, shapes,
+through the real public API: ten interlinked tenants with aliases, roles, POVs, Streams, contracts,
 identities, grants, groups, cross-tenant shares and party groups, plus ~690 backdated documents
 and mixed read cursors. Sized against the service's own caps and page sizes, so pagination, limit
 alerts, lifecycle badges and cross-tenant screens all have data behind them. No email is involved:

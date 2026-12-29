@@ -4,7 +4,7 @@ Fills the local QA database with a realistic, fully interlinked UI dataset.
 
 .DESCRIPTION
 Resets and migrates the local QA database, waits for a fresh QA process, then drives the real
-public API to build ten tenants with aliases, roles, POVs, Streams, shapes, identities, grants, groups,
+public API to build ten tenants with aliases, roles, POVs, Streams, contracts, identities, grants, groups,
 cross-tenant shares, party groups and several hundred documents — sized against the service's
 own caps and page sizes so the UI meets pagination, limit alerts, lifecycle badges and
 cross-tenant screens with actual data behind them.
@@ -28,7 +28,7 @@ revision produces the same graph.
 Seeds on top of whatever is already there. Only useful when a previous run died mid-way; the
 seeder does not reconcile existing rows, so a clean reset is the supported path. The existing
 database must already expose exactly the migrations of the database checkout, identity credential-expiry,
-hashed DOMAIN-verification, and document-attribute/Shape-sharing contracts or the seed aborts.
+hashed DOMAIN-verification, and document-attribute/Contract-sharing contracts or the seed aborts.
 
 .EXAMPLE
 .\seed-ui.ps1
@@ -164,7 +164,7 @@ WITH migration_contract AS (
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = 'de_schema' AND table_name = 'alias_domain_challenge'
               AND column_name IN ('token', 'record_value', 'challenge_token')
-        ) AS secret_shape,
+        ) AS secret_contract,
         TO_REGPROCEDURE('de_schema.fn_alias_domain_challenge_create(integer,bigint,bigint,bigint,text,text,bytea,timestamp with time zone,smallint,bigint)') IS NOT NULL AS create_function,
         TO_REGPROCEDURE('de_schema.fn_alias_domain_verify_publish(integer,bigint,bytea[],bigint)') IS NOT NULL
             AND TO_REGPROCEDURE('de_schema.fn_alias_vat_review(text,bigint,boolean,character,text)') IS NOT NULL AS verify_function
@@ -187,7 +187,7 @@ SELECT CONCAT_WS('|',
         WHERE a.attrelid = 'de_schema.identity'::regclass
           AND a.attname = 'credential_expires_at'), FALSE),
     COALESCE((SELECT challenge_table FROM domain_contract), FALSE),
-    COALESCE((SELECT secret_shape FROM domain_contract), FALSE),
+    COALESCE((SELECT secret_contract FROM domain_contract), FALSE),
     COALESCE((SELECT create_function FROM domain_contract), FALSE),
     COALESCE((SELECT verify_function FROM domain_contract), FALSE),
     EXISTS (
@@ -198,20 +198,20 @@ SELECT CONCAT_WS('|',
     EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'de_schema'
-          AND table_name = 'shape'
-          AND column_name = 'contract_sha256'
+          AND table_name = 'contract'
+          AND column_name = 'terms_sha256'
     ),
     (
         SELECT COUNT(*) = 3
         FROM information_schema.columns
         WHERE table_schema = 'de_schema'
           AND table_name = 'document'
-          AND column_name IN ('shape_sid', 'shape_version_id', 'attributes')
+          AND column_name IN ('contract_sid', 'contract_version_id', 'attributes')
     ),
     EXISTS (
         SELECT 1 FROM information_schema.tables
         WHERE table_schema = 'de_schema'
-          AND table_name = 'shape_share'
+          AND table_name = 'contract_share'
     ),
     TO_REGCLASS('de_schema.outbox_document') IS NOT NULL
         AND TO_REGCLASS('de_schema.queue_ruleset') IS NOT NULL
@@ -223,7 +223,7 @@ SELECT CONCAT_WS('|',
         FROM information_schema.columns
         WHERE table_schema = 'de_schema'
           AND table_name IN ('pov', 'trace')
-          AND column_name = 'shape_sid'
+          AND column_name = 'contract_sid'
     ),
     TO_REGCLASS('de_schema.stream') IS NOT NULL
         AND TO_REGCLASS('de_schema.identity_stream') IS NOT NULL
@@ -236,8 +236,8 @@ if ($databaseContractState -ne 't|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t')
     throw ("The local QA database is stale (published contract '$databaseContractState'; expected " +
         "'t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t|t'). Run seed-ui.ps1 without -SkipReset so Flyway " +
         "clean/migrate rebuilds the checkout with identity credential expiry, hashed DOMAIN " +
-        "verification, tenant attribute definitions, editable Shapes, Document " +
-        "Shape ids/attributes, explicit Shape shares, document routing, typed POVs, and Streams before the service or UI reads the database.")
+        "verification, tenant attribute definitions, editable Contracts, Document " +
+        "Contract ids/attributes, explicit Contract shares, document routing, typed POVs, and Streams before the service or UI reads the database.")
 }
 Write-SeedStep "Published database contract with credential expiry, DOMAIN verification, and feature schema is exact"
 

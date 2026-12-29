@@ -168,7 +168,7 @@ app:
         max-canonical-bytes: 10485760
         max-framed-bytes: 10485760
         db-storage-threshold-bytes: 0
-        shape-cache-ttl: PT30S
+        contract-cache-ttl: PT30S
         alias-cache-ttl: PT5M
         acceptance:
             preparation-bytes: 805306368

@@ -110,7 +110,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "typescript-angular smoke generation failed" }
 
     foreach ($model in @("tenantAttributeDefinitionCreateRequest", "tenantAttributeDefinitionReplaceRequest",
-            "tenantAttributeDefinitionResponse", "shapeAttributeDefinitionRequest", "shapeAttributeResponse")) {
+            "tenantAttributeDefinitionResponse", "contractAttributeDefinitionRequest", "contractAttributeResponse")) {
         $modelFile = Join-Path $outDir "model/$model.ts"
         $modelText = Get-Content -LiteralPath $modelFile -Raw
         if ($modelText -notmatch '(?m)^\s*description:\s*string;\s*$') {
